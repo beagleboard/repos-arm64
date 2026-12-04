@@ -4,7 +4,7 @@ mirror="https://deb.debian.org/debian"
 
 package_name="openssh"
 debian_pkg_name="${package_name}"
-package_version="10.3p1"
+package_version="10.6p2"
 
 reprepro_dir="o/${package_name}"
 dl_path="pool/main/${reprepro_dir}/"
