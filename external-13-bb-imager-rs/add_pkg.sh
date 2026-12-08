@@ -6,12 +6,12 @@ outgoing="/var/www/html/farm/outgoing"
 source ../version.sh
 
 if [ ! -f ./bb-imager-cli_${bb_imager_rs_version}_arm64.deb ] ; then
-	rm -rf ./*.deb || true
+	rm -rf ./bb-imager-cli_*.deb || true
 	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-cli_${bb_imager_rs_version}_arm64.deb
 fi
 
 if [ ! -f ./bb-imager-gui_${bb_imager_rs_version}_arm64.deb ] ; then
-	rm -rf ./*.deb || true
+	rm -rf ./bb-imager-gui_*.deb || true
 	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-gui_${bb_imager_rs_version}_arm64.deb
 fi
 
