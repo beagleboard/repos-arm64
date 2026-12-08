@@ -5,19 +5,19 @@ outgoing="/var/www/html/farm/outgoing"
 
 source ../version.sh
 
-if [ ! -f ./bb-imager-cli_${bb_imager_rs_version}_arm64.deb ] ; then
+if [ ! -f ./bb-imager-cli_${bb_imager_rs_version}_${deb_arch}.deb ] ; then
 	rm -rf ./bb-imager-cli_*.deb || true
-	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-cli_${bb_imager_rs_version}_arm64.deb
+	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-cli_${bb_imager_rs_version}_${deb_arch}.deb
 fi
 
-if [ ! -f ./bb-imager-gui_${bb_imager_rs_version}_arm64.deb ] ; then
+if [ ! -f ./bb-imager-gui_${bb_imager_rs_version}_${deb_arch}.deb ] ; then
 	rm -rf ./bb-imager-gui_*.deb || true
-	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-gui_${bb_imager_rs_version}_arm64.deb
+	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-gui_${bb_imager_rs_version}_${deb_arch}.deb
 fi
 
 run () {
-	reprepro --section misc -b ${repo} -C main includedeb ${suite} ./bb-imager-cli_${bb_imager_rs_version}_arm64.deb
-	reprepro --section misc -b ${repo} -C main includedeb ${suite} ./bb-imager-gui_${bb_imager_rs_version}_arm64.deb
+	reprepro --section misc -b ${repo} -C main includedeb ${suite} ./bb-imager-cli_${bb_imager_rs_version}_${deb_arch}.deb
+	reprepro --section misc -b ${repo} -C main includedeb ${suite} ./bb-imager-gui_${bb_imager_rs_version}_${deb_arch}.deb
 }
 
 runner () {
