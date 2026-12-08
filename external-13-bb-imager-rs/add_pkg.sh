@@ -5,6 +5,8 @@ outgoing="/var/www/html/farm/outgoing"
 
 source ../version.sh
 
+deb_arch="arm64"
+
 if [ ! -f ./bb-imager-cli_${bb_imager_rs_version}_${deb_arch}.deb ] ; then
 	rm -rf ./bb-imager-cli_*.deb || true
 	wget -c https://github.com/beagleboard/bb-imager-rs/releases/download/${bb_imager_rs_version}/bb-imager-cli_${bb_imager_rs_version}_${deb_arch}.deb
