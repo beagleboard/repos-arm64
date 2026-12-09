@@ -21,6 +21,13 @@ if [ -n "${default_user}" ] ; then
 			"${default_home}/.config/xfce4/xfconf" \
 			"${xfconf_dir}" \
 			"${xfconf_dir}/xfwm4.xml"
+	elif [ -f "${xfconf_dir}/xfwm4.xml" ] ; then
+		#older builds shipped: vblank_mode=auto, use_compositing=true
+		sed -i \
+			-e 's|\(<property name="vblank_mode" type="string" value=\)"auto"|\1"xpresent"|' \
+			-e 's|\(<property name="use_compositing" type="bool" value=\)"true"|\1"false"|' \
+			"${xfconf_dir}/xfwm4.xml"
+		chown "${default_user}:${default_group}" "${xfconf_dir}/xfwm4.xml"
 	fi
 fi
 
