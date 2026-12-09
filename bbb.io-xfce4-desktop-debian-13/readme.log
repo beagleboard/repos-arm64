@@ -1,0 +1,3 @@
+  * xfce-perchannel-xml/xfwm4.xml
+  * force vblank_mode auto -> xpresent. auto picks GLX when GLX is available, and that’s the glXBindTexImageEXT abort.
+  * force use_compositing true -> false.

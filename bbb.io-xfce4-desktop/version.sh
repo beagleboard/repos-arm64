@@ -18,5 +18,3 @@ debian_patch=""
 clear_changelog="enable"
 
 bookworm_version="~bookworm+20260430"
-trixie_version="~trixie+20260430"
-forky_version="~forky+20260430"
