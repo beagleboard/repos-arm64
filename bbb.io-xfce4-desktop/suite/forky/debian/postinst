@@ -6,4 +6,22 @@ if [ ! -f /etc/X11/xorg.conf.d/10-xorg.conf ] ; then
 	cp -v /etc/bbb.io/templates/modesetting.xorg.conf /etc/X11/xorg.conf.d/10-xorg.conf
 fi
 
+#Default user is always uid 1000, but the name varies (debian, voodoo, etc)
+default_user=$(getent passwd 1000 | cut -d: -f1 || true)
+if [ -n "${default_user}" ] ; then
+	default_home=$(getent passwd 1000 | cut -d: -f6)
+	default_group=$(id -gn "${default_user}")
+	xfconf_dir="${default_home}/.config/xfce4/xfconf/xfce-perchannel-xml"
+	if [ -d "${default_home}" ] && [ ! -f "${xfconf_dir}/xfwm4.xml" ] ; then
+		mkdir -p "${xfconf_dir}"
+		cp -v /etc/bbb.io/templates/xfce4/xfwm4.xml "${xfconf_dir}/xfwm4.xml"
+		#fix ownership of every dir we may have created under ~/.config
+		chown "${default_user}:${default_group}" "${default_home}/.config" \
+			"${default_home}/.config/xfce4" \
+			"${default_home}/.config/xfce4/xfconf" \
+			"${xfconf_dir}" \
+			"${xfconf_dir}/xfwm4.xml"
+	fi
+fi
+
 #DEBHELPER#
