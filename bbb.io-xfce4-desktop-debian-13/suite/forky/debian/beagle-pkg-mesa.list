@@ -1,0 +1,23 @@
+### Warning this file is updated via the bbb.io-xfce4-desktop package
+### Nothing is enabled by default, but feel free to enable repos as needed
+
+###
+### https://gitlab.com/beagle-pkgs/ci-debian-14-mesa-next
+### enable Mesa for local testing right before it gets merged to our repo
+###
+
+#deb [trusted=yes] https://beagle-pkgs.gitlab.io/ci-debian-14-mesa-next stable main
+
+###
+### https://gitlab.com/beagle-pkgs/ci-debian-14-mesa-26.3
+### enable Mesa 26.3 build for local testing
+###
+
+#deb [trusted=yes] https://beagle-pkgs.gitlab.io/ci-debian-14-mesa-26.3 stable main
+
+###
+### https://gitlab.com/beagle-pkgs/ci-debian-14-mesa-27.0
+### enable Mesa 27.0 build for local testing
+###
+
+#deb [trusted=yes] https://beagle-pkgs.gitlab.io/ci-debian-14-mesa-27.0 stable main
