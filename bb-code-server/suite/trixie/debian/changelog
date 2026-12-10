@@ -1,8 +1,8 @@
-bb-code-server (4.149.0-0bbbio0~trixie+20261206) trixie; urgency=low
+bb-code-server (4.150.0-0bbbio0~trixie+20261210) trixie; urgency=low
 
   * Changed
-  * Updated to Code 1.149.0
+  * Updated to Code 1.150.0
   * Updated Node to v24.22.3
 
- -- Robert Nelson <robertcnelson@gmail.com>  Sun, 06 Dec 2026 10:42:02 -0600
+ -- Robert Nelson <robertcnelson@gmail.com>  Thu, 10 Dec 2026 08:49:07 -0600
 
