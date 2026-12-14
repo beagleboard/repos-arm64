@@ -17,7 +17,7 @@ debian_patch=""
 
 clear_changelog="enable"
 
-bookworm_version="~bookworm+20261208"
-trixie_version="~trixie+20261208"
-forky_version="~forky+20261208"
-noble_version="~noble+20261208"
+bookworm_version="~bookworm+20261214"
+trixie_version="~trixie+20261214"
+forky_version="~forky+20261214"
+noble_version="~noble+20261214"
