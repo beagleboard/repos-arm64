@@ -1,8 +1,8 @@
-bbb.io-kernel (1.20261208.0-0~trixie+20261214) trixie; urgency=low
+bbb.io-kernel (1.20261214.0-0~trixie+20261214) trixie; urgency=low
 
   * Kernel Updates
   * linux-image-7.4.0-rc7-arm64-k3-r8
   * linux-image-7.4.0-rc7-arm64-r1
 
- -- Robert Nelson <robertcnelson@gmail.com>  Mon, 14 Dec 2026 08:37:17 -0600
+ -- Robert Nelson <robertcnelson@gmail.com>  Mon, 14 Dec 2026 08:45:55 -0600
 

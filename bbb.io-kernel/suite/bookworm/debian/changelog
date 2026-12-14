@@ -1,6 +1,6 @@
-bbb.io-kernel (1.20261208.0-0~bookworm+20261214) bookworm; urgency=low
+bbb.io-kernel (1.20261214.0-0~bookworm+20261214) bookworm; urgency=low
 
   * Kernel Updates
 
- -- Robert Nelson <robertcnelson@gmail.com>  Mon, 14 Dec 2026 08:37:17 -0600
+ -- Robert Nelson <robertcnelson@gmail.com>  Mon, 14 Dec 2026 08:45:55 -0600
 
