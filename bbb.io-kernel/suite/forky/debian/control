@@ -135,11 +135,11 @@ Description: BeagleBoard.org TI sgx modules for 6.12-ti Branch
 Package: bbb.io-kernel-6.6-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-image-6.6.163-arm64-k3-r67
+Pre-Depends: linux-image-6.6.164-arm64-k3-r68
 Depends: ${misc:Depends}
 Recommends:
  rtw88-modprobe-conf
- , rtw88-modules-6.6.163-arm64-k3-r67
+ , rtw88-modules-6.6.164-arm64-k3-r68
 Description: BeagleBoard.org 6.6-k3 for ARMv8 (meta-package)
  This package depends on the latest 6.6-k3 kernel and modules
  for use on 64-bit ARMv8 machines.
@@ -147,7 +147,7 @@ Description: BeagleBoard.org 6.6-k3 for ARMv8 (meta-package)
 Package: bbb.io-headers-6.6-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-headers-6.6.163-arm64-k3-r67
+Pre-Depends: linux-headers-6.6.164-arm64-k3-r68
 Depends: ${misc:Depends}
 Description: Header files for BeagleBoard.org 6.6-k3 ARMv8 (meta-package)
  This package depends on the architecture-specific header files for the
@@ -156,11 +156,11 @@ Description: Header files for BeagleBoard.org 6.6-k3 ARMv8 (meta-package)
 Package: bbb.io-kernel-6.6-rt-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-image-6.6.163-rt-arm64-k3-r67
+Pre-Depends: linux-image-6.6.164-rt-arm64-k3-r68
 Depends: ${misc:Depends}
 Recommends:
  rtw88-modprobe-conf
- , rtw88-modules-6.6.163-rt-arm64-k3-r67
+ , rtw88-modules-6.6.164-rt-arm64-k3-r68
 Description: BeagleBoard.org 6.6-rt-k3 for ARMv8 (meta-package)
  This package depends on the latest 6.6-rt-k3 kernel and modules
  for use on 64-bit ARMv8 machines.
@@ -168,7 +168,7 @@ Description: BeagleBoard.org 6.6-rt-k3 for ARMv8 (meta-package)
 Package: bbb.io-headers-6.6-rt-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-headers-6.6.163-rt-arm64-k3-r67
+Pre-Depends: linux-headers-6.6.164-rt-arm64-k3-r68
 Depends: ${misc:Depends}
 Description: Header files for BeagleBoard.org 6.6-rt-k3 ARMv8 (meta-package)
  This package depends on the architecture-specific header files for the
@@ -177,11 +177,11 @@ Description: Header files for BeagleBoard.org 6.6-rt-k3 ARMv8 (meta-package)
 Package: bbb.io-kernel-6.12-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-image-6.12.119-arm64-k3-r70
+Pre-Depends: linux-image-6.12.121-arm64-k3-r71
 Depends: ${misc:Depends}
 Recommends:
  rtw88-modprobe-conf
- , rtw88-modules-6.12.119-arm64-k3-r70
+ , rtw88-modules-6.12.121-arm64-k3-r71
 Description: BeagleBoard.org 6.12-k3 for ARMv8 (meta-package)
  This package depends on the latest 6.12-k3 kernel and modules
  for use on 64-bit ARMv8 machines.
@@ -189,7 +189,7 @@ Description: BeagleBoard.org 6.12-k3 for ARMv8 (meta-package)
 Package: bbb.io-headers-6.12-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-headers-6.12.119-arm64-k3-r70
+Pre-Depends: linux-headers-6.12.121-arm64-k3-r71
 Depends: ${misc:Depends}
 Description: Header files for BeagleBoard.org 6.12-k3 ARMv8 (meta-package)
  This package depends on the architecture-specific header files for the
@@ -198,11 +198,11 @@ Description: Header files for BeagleBoard.org 6.12-k3 ARMv8 (meta-package)
 Package: bbb.io-kernel-6.18-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-image-6.18.67-arm64-k3-r69
+Pre-Depends: linux-image-6.18.68-arm64-k3-r70
 Depends: ${misc:Depends}
 Recommends:
  rtw88-modprobe-conf
- , rtw88-modules-6.18.67-arm64-k3-r69
+ , rtw88-modules-6.18.68-arm64-k3-r70
 Description: BeagleBoard.org 6.18-k3 for ARMv8 (meta-package)
  This package depends on the latest 6.18-k3 kernel and modules
  for use on 64-bit ARMv8 machines.
@@ -210,7 +210,7 @@ Description: BeagleBoard.org 6.18-k3 for ARMv8 (meta-package)
 Package: bbb.io-headers-6.18-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-headers-6.18.67-arm64-k3-r69
+Pre-Depends: linux-headers-6.18.68-arm64-k3-r70
 Depends: ${misc:Depends}
 Description: Header files for BeagleBoard.org 6.18-k3 ARMv8 (meta-package)
  This package depends on the architecture-specific header files for the
@@ -219,7 +219,7 @@ Description: Header files for BeagleBoard.org 6.18-k3 ARMv8 (meta-package)
 Package: bbb.io-kernel-7.3-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-image-7.3.8-arm64-k3-r15
+Pre-Depends: linux-image-7.3.9-arm64-k3-r16
 Depends: ${misc:Depends}
 Description: BeagleBoard.org 7.3-k3 for ARMv8 (meta-package)
  This package depends on the latest 7.3-k3 kernel and modules
@@ -228,7 +228,7 @@ Description: BeagleBoard.org 7.3-k3 for ARMv8 (meta-package)
 Package: bbb.io-headers-7.3-k3
 Section: metapackages
 Architecture: arm64
-Pre-Depends: linux-headers-7.3.8-arm64-k3-r15
+Pre-Depends: linux-headers-7.3.9-arm64-k3-r16
 Depends: ${misc:Depends}
 Description: Header files for BeagleBoard.org 7.3-k3 ARMv8 (meta-package)
  This package depends on the architecture-specific header files for the
