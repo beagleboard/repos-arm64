@@ -1,0 +1,82 @@
+From 705a9a5e1fbcaf66fbcc6b0296c1e6a6ef1ddb86 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:44 +0200
+Subject: [PATCH 03/59] pipe-loader: Load the thames accel driver
+
+The screen isn't wrapped with debug_screen_wrap(), because the ddebug,
+trace and noop screens forward neither get_ml_device() nor
+get_screen_fd(), so a wrapped screen would crash as soon as Teflon looks
+for an ML device.
+
+Generated-by: LLM
+---
+ .../auxiliary/pipe-loader/pipe_loader_drm.c   |  1 +
+ .../auxiliary/target-helpers/drm_helper.h     | 20 +++++++++++++++++++
+ .../target-helpers/drm_helper_public.h        |  1 +
+ 3 files changed, 22 insertions(+)
+
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index d030845..ce6078f 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -86,6 +86,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
+    &etnaviv_driver_descriptor,
+    &rocket_driver_descriptor,
+    &ethosu_driver_descriptor,
++   &thames_driver_descriptor,
+    &tegra_driver_descriptor,
+    &lima_driver_descriptor,
+    &zink_driver_descriptor,
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/auxiliary/target-helpers/drm_helper.h
+index e53b7ed..443b8b1 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -53,6 +53,7 @@ const struct drm_driver_descriptor descriptor_name = {         \
+ #undef GALLIUM_ASAHI
+ #undef GALLIUM_ROCKET
+ #undef GALLIUM_ETHOSU
++#undef GALLIUM_THAMES
+ #endif
+ 
+ #ifdef GALLIUM_I915
+@@ -485,6 +486,25 @@ DRM_DRIVER_DESCRIPTOR(ethosu, NULL, 0)
+ DRM_DRIVER_DESCRIPTOR_STUB(ethosu)
+ #endif
+ 
++#ifdef GALLIUM_THAMES
++#include "thames/drm/thames_drm_public.h"
++
++static struct pipe_screen *
++pipe_thames_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   /* Not wrapped with debug_screen_wrap(), as none of the debug screens
++    * forward get_ml_device() or get_screen_fd(), both of which this driver
++    * needs.
++    */
++   return thames_drm_screen_create(fd, config);
++}
++
++DRM_DRIVER_DESCRIPTOR(thames, NULL, 0)
++
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(thames)
++#endif
++
+ #ifdef GALLIUM_KMSRO
+ #include "kmsro/drm/kmsro_drm_public.h"
+ 
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper_public.h b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+index fe0e122..b1efc92 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -24,6 +24,7 @@ extern const struct drm_driver_descriptor etnaviv_driver_descriptor;
+ extern const struct drm_driver_descriptor rknpu_driver_descriptor;
+ extern const struct drm_driver_descriptor rocket_driver_descriptor;
+ extern const struct drm_driver_descriptor ethosu_driver_descriptor;
++extern const struct drm_driver_descriptor thames_driver_descriptor;
+ extern const struct drm_driver_descriptor tegra_driver_descriptor;
+ extern const struct drm_driver_descriptor lima_driver_descriptor;
+ extern const struct drm_driver_descriptor zink_driver_descriptor;
+-- 
+2.55.0
+

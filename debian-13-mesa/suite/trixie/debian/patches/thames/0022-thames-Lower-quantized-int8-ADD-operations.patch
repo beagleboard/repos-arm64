@@ -1,0 +1,291 @@
+From 716c57cd7dc61543e23a7bb8f1a0341481b18cd7 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 22/59] thames: Lower quantized int8 ADD operations
+
+Take the Gallium operation and bring it into a thames_operation.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_add.c       | 78 +++++++++++++++++++
+ .../drivers/thames/codegen/thames_codegen.h   | 11 +++
+ .../drivers/thames/codegen/thames_graph.c     |  3 +
+ src/gallium/drivers/thames/meson.build        |  1 +
+ src/gallium/drivers/thames/thames_lower.c     | 53 +++++++++++++
+ src/gallium/drivers/thames/thames_ml.c        |  2 +
+ src/gallium/drivers/thames/thames_operation.h | 14 ++++
+ 7 files changed, 162 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_add.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_add.c b/src/gallium/drivers/thames/codegen/thames_add.c
+new file mode 100644
+index 0000000..687d8f7
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_add.c
+@@ -0,0 +1,78 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <math.h>
++
++#include "util/macros.h"
++
++#include "thames_codegen.h"
++
++#define ADD_FRACTION_BITS  16u
++#define ADD_FACTOR_UNITY   (1 << (ADD_FRACTION_BITS / 2))
++#define ADD_ROUNDING_STEP  4
++#define ADD_ROUNDING_SCALE ((1 << ADD_FRACTION_BITS) / ADD_ROUNDING_STEP)
++
++static int32_t
++calc_stepped_quotient(double real, int32_t m2)
++{
++   return ADD_ROUNDING_STEP * (int32_t)round(ADD_ROUNDING_SCALE * real / (double)m2);
++}
++
++static unsigned
++choose_fine_input(const double scale[ADD_INPUTS])
++{
++   if (scale[0] < scale[1])
++      return 0;
++
++   return 1;
++}
++
++static bool
++calc_factors_in_range(double fine_scale, double coarse_scale, double output_scale, int32_t *m1,
++                      int32_t *m2)
++{
++   *m2 = (int32_t)round(ADD_FACTOR_UNITY * coarse_scale / output_scale);
++   if (*m2 < ADD_FACTOR_UNITY / 2 || *m2 > ADD_FACTOR_UNITY - 1)
++      return false;
++
++   *m1 = calc_stepped_quotient(fine_scale / output_scale, *m2);
++   if (*m1 < 1 || *m1 > ADD_FACTOR_UNITY - 1)
++      return false;
++
++   return true;
++}
++
++void
++thames_add_calc_quant(struct thames_add *add,
++                      const struct thames_tensor *input0,
++                      const struct thames_tensor *input1,
++                      const struct thames_tensor *output)
++{
++   const double scale[ADD_INPUTS] = {input0->scale, input1->scale};
++   const int zero_point[ADD_INPUTS] = {input0->zero_point, input1->zero_point};
++   const double output_scale = output->scale;
++   double fine_bias, coarse_bias, bias;
++   unsigned fine_input, coarse_input;
++   int32_t m1, m2;
++   ASSERTED bool factors_in_range;
++
++   assert(scale[0] > 0.0 && scale[1] > 0.0 && output_scale > 0.0);
++
++   fine_input = choose_fine_input(scale);
++   coarse_input = 1 - fine_input;
++
++   factors_in_range =
++      calc_factors_in_range(scale[fine_input], scale[coarse_input], output_scale, &m1, &m2);
++   assert(factors_in_range);
++
++   fine_bias = (double)zero_point[fine_input] * scale[fine_input] / output_scale;
++   coarse_bias = (double)zero_point[coarse_input] * scale[coarse_input] / output_scale;
++   bias = (double)output->zero_point - fine_bias - coarse_bias;
++
++   add->multiplier[fine_input] = m1 * m2;
++   add->multiplier[coarse_input] = ADD_FACTOR_UNITY * m2;
++   add->bias = calc_stepped_quotient(bias, m2) * m2;
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index c526725..3c5f19e 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -15,6 +15,12 @@
+ struct thames_kernel_buffer;
+ struct thames_emitter;
+ 
++#define ADD_GROUP_ELEMENTS 8u
++
++#define ADD_GROUPS 4u
++
++#define ADD_ELEMENTS_PER_TRIP (ADD_GROUP_ELEMENTS * ADD_GROUPS)
++
+ #define NCHW_EDGE THAMES_VECTOR_SIZE
+ 
+ static inline unsigned
+@@ -47,6 +53,11 @@ int32_t thames_calc_branch_offset(struct thames_emitter *emitter, unsigned branc
+ #define THAMES_A11_SLOT      0x88u
+ #define THAMES_A12_SLOT      0x90u
+ 
++void thames_add_calc_quant(struct thames_add *add,
++                           const struct thames_tensor *input0,
++                           const struct thames_tensor *input1,
++                           const struct thames_tensor *output);
++
+ bool thames_nchw_is_rgb(const struct thames_operation *operation);
+ 
+ void thames_compile_nchw(struct thames_subgraph *subgraph,
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 8a19f3b..523bc24 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -158,6 +158,9 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+ 
+       status_offset = operations_offset + index * (unsigned)sizeof(struct thames_status_operation);
+       switch (operation->type) {
++      case THAMES_OPERATION_TYPE_ADD:
++         break;
++
+       case THAMES_OPERATION_TYPE_TO_NCHW:
+       case THAMES_OPERATION_TYPE_FROM_NCHW:
+          thames_compile_nchw(subgraph, operation, kernel);
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 1c0288d..6d8bc40 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_thames = files(
++  'codegen/thames_add.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+   'codegen/thames_nchw_rgb.c',
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index f306c7a..a52748f 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -283,6 +283,55 @@ thames_lower_ensure_nchw_input(struct thames_subgraph *subgraph,
+    return nchw;
+ }
+ 
++static void
++lower_add(struct thames_subgraph *subgraph,
++          const struct pipe_ml_operation *poperation, unsigned out)
++{
++   const struct pipe_tensor *pinput0 = poperation->input_tensors[0];
++   const struct pipe_tensor *pinput1 = poperation->input_tensors[1];
++   ASSERTED const struct pipe_tensor *pout = poperation->output_tensors[0];
++   struct thames_operation operation = {0};
++   struct thames_add *add = &operation.add;
++   const struct thames_tensor *input0;
++   const struct thames_tensor *input1;
++   const struct thames_tensor *output;
++   unsigned plane_size;
++
++   operation.type = THAMES_OPERATION_TYPE_ADD;
++   operation.input_idx[0] = thames_lower_ensure_nchw_input(subgraph, pinput0);
++   operation.input_idx[1] = thames_lower_ensure_nchw_input(subgraph, pinput1);
++   operation.input_count = 2;
++   operation.output_idx = out;
++
++   input0 = thames_find_tensor(subgraph, operation.input_idx[0]);
++   input1 = thames_find_tensor(subgraph, operation.input_idx[1]);
++   output = thames_find_tensor(subgraph, out);
++
++   assert(pinput0->data == NULL && pinput1->data == NULL);
++   assert(pout->rank <= ARRAY_SIZE(pout->dims));
++   assert(pout->dims[0] == 1);
++   assert(input0->shape.height == output->shape.height);
++   assert(input0->shape.width == output->shape.width);
++   assert(input0->shape.channels == output->shape.channels);
++   assert(input1->shape.height == output->shape.height);
++   assert(input1->shape.width == output->shape.width);
++   assert(input1->shape.channels == output->shape.channels);
++
++   operation.ifm = input0->shape;
++
++   plane_size = output->shape.height * output->shape.width;
++   assert(plane_size != 0 && output->shape.channels != 0);
++
++   add->plane_walk = ALIGN_POT(plane_size, ADD_ELEMENTS_PER_TRIP);
++   add->plane_trips = add->plane_walk / ADD_ELEMENTS_PER_TRIP;
++   add->plane_stride = thames_tensor_get_plane_stride(output);
++   assert(add->plane_walk <= add->plane_stride);
++
++   thames_add_calc_quant(add, input0, input1, output);
++
++   util_dynarray_append(&subgraph->operations, operation);
++}
++
+ static unsigned
+ count_tensors(const struct pipe_ml_operation *poperations, unsigned count)
+ {
+@@ -335,6 +384,10 @@ thames_lower_graph(struct thames_subgraph *subgraph,
+       register_tensor(subgraph, out, pout, THAMES_LAYOUT_NCHW);
+ 
+       switch (poperation->type) {
++      case PIPE_ML_OPERATION_TYPE_ADD:
++         lower_add(subgraph, poperation, out);
++         break;
++
+       default:
+          UNREACHABLE("Unsupported operation type");
+       }
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index f187557..591feaf 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -626,6 +626,8 @@ static const char *
+ get_operation_type_name(const struct thames_operation *operation)
+ {
+    switch (operation->type) {
++   case THAMES_OPERATION_TYPE_ADD:
++      return "add";
+    case THAMES_OPERATION_TYPE_TO_NCHW:
+       return "to_nchw";
+    case THAMES_OPERATION_TYPE_FROM_NCHW:
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index deabc27..b0b11a5 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -7,6 +7,7 @@
+ #define THAMES_OPERATION_H
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ enum thames_layout {
+    THAMES_LAYOUT_NHWC,
+@@ -14,6 +15,7 @@ enum thames_layout {
+ };
+ 
+ enum thames_operation_type {
++   THAMES_OPERATION_TYPE_ADD,
+    THAMES_OPERATION_TYPE_TO_NCHW,
+    THAMES_OPERATION_TYPE_FROM_NCHW,
+ };
+@@ -63,6 +65,17 @@ struct thames_tensor {
+    bool is_external_output;
+ };
+ 
++#define ADD_INPUTS 2u
++
++struct thames_add {
++   unsigned plane_trips;
++   unsigned plane_walk;
++   unsigned plane_stride;
++
++   int32_t multiplier[ADD_INPUTS];
++   int32_t bias;
++};
++
+ #define NCHW_RGB_CHANNELS 3u
+ 
+ #define NCHW_RGB_MASKS 4u
+@@ -116,6 +129,7 @@ struct thames_operation {
+    unsigned constants_size;
+ 
+    union {
++      struct thames_add add;
+       struct thames_nchw nchw;
+    };
+ };
+-- 
+2.55.0
+

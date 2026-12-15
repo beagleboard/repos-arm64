@@ -1,0 +1,52 @@
+From 731d559504f4f27b8786662add3bada4beecbee0 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Sat, 28 Nov 2026 16:20:08 +0100
+Subject: [PATCH 59/59] docs/teflon: Add bit about Thames
+
+As it can be used now with Teflon for TensorFlow Lite inference.
+---
+ docs/teflon.rst | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/docs/teflon.rst b/docs/teflon.rst
+index 86d7035..4659346 100644
+--- a/docs/teflon.rst
++++ b/docs/teflon.rst
+@@ -18,6 +18,9 @@ Mesa contains a TensorFlow Lite delegate that can make use of NPUs to accelerate
+    * - Rocket
+      - ``RK3588 NPU``
+      - ``PINE64 QuartzPro64``
++   * - Thames
++     - ``Texas Instruments C7524``
++     - ``J722S on BeagleY-AI and J722S EVM``
+ 
+ .. list-table:: Tested models
+    :header-rows: 1
+@@ -54,7 +57,7 @@ Mesa contains a TensorFlow Lite delegate that can make use of NPUs to accelerate
+ Build
+ -----
+ 
+-Build Mesa as usual, with the -Dteflon=true argument. Make sure at least one of etnaviv or rocket gallium drivers is enabled, as Teflon only works with these drivers.
++Build Mesa as usual, with the -Dteflon=true argument. Make sure at least one of etnaviv, rocket or thames gallium drivers is enabled, as Teflon only works with these drivers.
+ 
+ Example instructions:
+ 
+@@ -69,14 +72,12 @@ Example instructions:
+ 
+    # Build Mesa
+    ~ $ cd mesa
+-   mesa $ meson setup build -Dgallium-drivers=etnaviv,rocket -Dvulkan-drivers= -Dteflon=true
++   mesa $ meson setup build -Dgallium-drivers=etnaviv,rocket,thames -Dvulkan-drivers= -Dteflon=true
+    mesa $ meson compile -C build
+ 
+ Install runtime dependencies
+ ----------------------------
+ 
+-Your board should have booted into a mainline 6.7 (6.8 for the i.MX8MP) or greater kernel.
+-
+ .. code-block:: console
+ 
+    # Install Python 3.10 and dependencies (as root)
+-- 
+2.55.0
+

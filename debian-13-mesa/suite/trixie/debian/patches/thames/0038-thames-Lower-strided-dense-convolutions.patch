@@ -1,0 +1,213 @@
+From 218c3ac9f42f261f9f9cf74de57512cd91c8aaad Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 38/59] thames: Lower strided dense convolutions
+
+Lower to a convolution operation that will use a new walk in which the
+chunks are composed of rows. This is because with a stride > 1 the
+position of the input doesn't match any more the position of the
+corresponding output.
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_conv_schedule.c     | 95 +++++++++++++++++++
+ src/gallium/drivers/thames/thames_lower.c     | 16 +++-
+ src/gallium/drivers/thames/thames_operation.h |  5 +
+ 3 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+index f0fdfcb..b87ce2d 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+@@ -14,6 +14,9 @@
+ static enum conv_walk
+ conv_choose_walk(const struct thames_operation *operation)
+ {
++   if (operation->conv.window.stride_height != 1u || operation->conv.window.stride_width != 1u)
++      return CONV_WALK_STRIDED;
++
+    if (operation->conv.window.height == 1u && operation->conv.window.width == 1u)
+       return CONV_WALK_POINTWISE;
+ 
+@@ -92,6 +95,60 @@ calc_conv_windowed_tile_volume(unsigned input_channels, unsigned window_reach,
+    return ALIGN_POT(pitch * (input_channels - 1u) + last_plane_reach, THAMES_CONV_TILE_ALIGN);
+ }
+ 
++static unsigned
++calc_conv_strided_full_chunk_reach(const struct thames_operation *operation,
++                                   const struct thames_tensor *input,
++                                   unsigned output_height, unsigned rows)
++{
++   const unsigned input_row_pitch = thames_tensor_get_row_pitch(input);
++   const unsigned input_plane = input_row_pitch * input->shape.height;
++   const unsigned bottom_reach = operation->conv.window.height - 1u;
++
++   if (rows == output_height)
++      return input_plane;
++
++   return (rows * operation->conv.window.stride_height + bottom_reach) * input_row_pitch;
++}
++
++static unsigned
++calc_conv_strided_tile_volume(unsigned tile_planes, unsigned chunk_reach,
++                              unsigned pitch)
++{
++   const unsigned span = pitch * (tile_planes - 1u) + chunk_reach;
++
++   return ALIGN_POT(span, THAMES_CONV_TILE_ALIGN);
++}
++
++static unsigned
++calc_conv_strided_chunk_rows(const struct thames_operation *operation,
++                             const struct thames_tensor *input,
++                             const struct thames_tensor *output,
++                             unsigned tile_budget)
++{
++   const unsigned output_height = output->shape.height;
++   const unsigned tile_planes = conv_count_tile_planes(operation);
++   unsigned rows;
++
++   for (rows = output_height; rows > 1u; rows--) {
++      unsigned chunk_reach;
++      unsigned pitch;
++      unsigned tile_volume;
++
++      if (rows != output_height && output_height % rows == 0u)
++         continue;
++
++      chunk_reach = calc_conv_strided_full_chunk_reach(operation, input, output_height, rows);
++      pitch = thames_calc_channel_pitch(chunk_reach);
++      tile_volume =
++         calc_conv_strided_tile_volume(tile_planes, chunk_reach, pitch);
++
++      if (tile_volume + THAMES_CONV_TILE_GUARD < tile_budget)
++         return rows;
++   }
++
++   return 1u;
++}
++
+ static bool
+ conv_chunk_has_stores(const struct thames_conv *conv, unsigned pixels)
+ {
+@@ -159,6 +216,38 @@ schedule_windowed_chunks(const struct thames_core_info *core_info,
+    return tile_volume < core_info->conv_tile_budget;
+ }
+ 
++static bool
++schedule_strided_chunks(const struct thames_core_info *core_info,
++                        struct thames_operation *operation,
++                        const struct thames_tensor *input,
++                        const struct thames_tensor *output)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned tile_budget = core_info->conv_tile_budget;
++   const unsigned output_height = output->shape.height;
++   const unsigned tile_planes = conv_count_tile_planes(operation);
++   unsigned chunk_reach;
++   unsigned tile_volume;
++   unsigned tile_size;
++
++   conv->chunk_rows = calc_conv_strided_chunk_rows(operation, input, output, tile_budget);
++   conv->full_chunks = output_height / conv->chunk_rows;
++   conv->remainder_rows = output_height % conv->chunk_rows;
++
++   assert(conv->remainder_rows != 0u || conv->full_chunks == 1u);
++
++   chunk_reach =
++      calc_conv_strided_full_chunk_reach(operation, input, output_height, conv->chunk_rows);
++   conv->tile_pitch = thames_calc_channel_pitch(chunk_reach);
++
++   tile_volume = calc_conv_strided_tile_volume(tile_planes, chunk_reach,
++                                               conv->tile_pitch);
++   tile_size = tile_volume + THAMES_CONV_TILE_GUARD;
++   conv->tile.range.size = conv->tile_lead_in + tile_size;
++
++   return tile_size < tile_budget;
++}
++
+ bool
+ thames_conv_schedule(const struct thames_core_info *core_info,
+                      struct thames_operation *operation,
+@@ -195,6 +284,12 @@ thames_conv_schedule(const struct thames_core_info *core_info,
+       assert(conv->padding.left == 1u && conv->padding.right == 1u);
+       return schedule_windowed_chunks(core_info, operation, window_reach, plane_pixels);
+    }
++
++   case CONV_WALK_STRIDED:
++      assert(operation->ofm.channels % THAMES_CONV_MMA_VECTOR == 0u);
++      assert(conv->padding.top == 0u);
++      assert(conv->padding.left == 0u);
++      return schedule_strided_chunks(core_info, operation, input, output);
+    }
+ 
+    UNREACHABLE("Unknown conv walk");
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index cd1cab0..afdf8a1 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -352,6 +352,8 @@ copy_conv_shape(struct thames_operation *operation,
+    operation->conv.padding.bottom = poperation->conv.padding_bottom;
+    operation->conv.padding.left = poperation->conv.padding_left;
+    operation->conv.padding.right = poperation->conv.padding_right;
++   operation->conv.window.stride_height = poperation->conv.stride_y;
++   operation->conv.window.stride_width = poperation->conv.stride_x;
+ 
+    copy_shape(&operation->ifm, poperation->input_tensors[0]);
+    copy_shape(&operation->ofm, poperation->output_tensors[0]);
+@@ -537,8 +539,18 @@ lower_conv(struct thames_subgraph *subgraph,
+    assert(poperation->conv.activation_min <= INT8_MIN);
+    assert(poperation->conv.activation_max >= INT8_MAX);
+ 
+-   assert(output->shape.height == input->shape.height);
+-   assert(output->shape.width == input->shape.width);
++   if (conv->window.stride_height == 1u && conv->window.stride_width == 1u) {
++      assert(output->shape.height == input->shape.height);
++      assert(output->shape.width == input->shape.width);
++   } else {
++      ASSERTED const unsigned strided_height =
++         DIV_ROUND_UP(input->shape.height, conv->window.stride_height);
++      ASSERTED const unsigned strided_width =
++         DIV_ROUND_UP(input->shape.width, conv->window.stride_width);
++
++      assert(output->shape.height == strided_height);
++      assert(output->shape.width == strided_width);
++   }
+ 
+    tile_fits = thames_conv_schedule(core_info, &operation, input, output);
+    assert(tile_fits);
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 8032996..29a6dcb 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -72,6 +72,8 @@ struct thames_tensor {
+ struct thames_window {
+    unsigned height;
+    unsigned width;
++   unsigned stride_height;
++   unsigned stride_width;
+ };
+ 
+ struct thames_padding {
+@@ -98,6 +100,7 @@ struct thames_block {
+ enum conv_walk {
+    CONV_WALK_POINTWISE,
+    CONV_WALK_WINDOWED,
++   CONV_WALK_STRIDED,
+ };
+ 
+ struct thames_conv {
+@@ -122,8 +125,10 @@ struct thames_conv {
+    unsigned panel_size;
+ 
+    unsigned chunk_pixels;
++   unsigned chunk_rows;
+    unsigned full_chunks;
+    unsigned remainder_pixels;
++   unsigned remainder_rows;
+ 
+    unsigned tile_pitch;
+ };
+-- 
+2.55.0
+

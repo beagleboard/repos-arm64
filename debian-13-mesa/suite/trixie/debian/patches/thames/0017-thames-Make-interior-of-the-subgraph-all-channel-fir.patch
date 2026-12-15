@@ -1,0 +1,227 @@
+From 74534e645a4619ff8ea297db7fa2b27ef653bc7d Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 17/59] thames: Make interior of the subgraph all channel-first
+
+Our kernels will work on tensors channel-first for performance, so add
+operations on the subgraph inputs to convert from channel-last, and also
+before outputs to convert them to channel-last.
+
+The conversion operations themselves are implemented in upcoming
+commits.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/thames_lower.c     | 115 +++++++++++++++++-
+ src/gallium/drivers/thames/thames_lower.h     |   3 +
+ src/gallium/drivers/thames/thames_ml.h        |   1 +
+ src/gallium/drivers/thames/thames_operation.h |   9 ++
+ 4 files changed, 127 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 36ae0e9..29d183a 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -11,6 +11,8 @@
+ 
+ #include "thames_lower.h"
+ 
++#define THAMES_TRANSPOSE_BLOCK (THAMES_VECTOR_SIZE * THAMES_VECTOR_SIZE)
++
+ static bool
+ frontend_produces(const struct pipe_ml_operation *poperations, unsigned count,
+                   unsigned index)
+@@ -43,6 +45,7 @@ register_tensor(struct thames_subgraph *subgraph, unsigned index,
+                 const struct pipe_tensor *ptensor,
+                 enum thames_layout layout)
+ {
++   const bool is_nhwc = layout == THAMES_LAYOUT_NHWC;
+    struct thames_tensor tensor = {0};
+ 
+    assert(!thames_find_tensor(subgraph, index));
+@@ -52,7 +55,9 @@ register_tensor(struct thames_subgraph *subgraph, unsigned index,
+    tensor.zero_point = ptensor->zero_point;
+    tensor.scale = ptensor->scale;
+ 
+-   tensor.is_external_output = ptensor->is_external_output;
++   /* Only the NHWC tensor at a subgraph edge is external: an NCHW tensor is
++    * internal to the subgraph and the host never reads it. */
++   tensor.is_external_output = is_nhwc && ptensor->is_external_output;
+ 
+    util_dynarray_append(&subgraph->tensors, tensor);
+ }
+@@ -80,9 +85,117 @@ register_edges(struct thames_subgraph *subgraph,
+    }
+ }
+ 
++static unsigned
++allocate_tensor_index(struct thames_subgraph *subgraph)
++{
++   return subgraph->tensor_index_count++;
++}
++
++static void
++lower_conversion(struct thames_subgraph *subgraph,
++                 enum thames_operation_type type, unsigned input,
++                 unsigned output)
++{
++   struct thames_operation conversion = {0};
++
++   conversion.type = type;
++   conversion.input_idx[0] = input;
++   conversion.input_count = 1;
++   conversion.output_idx = output;
++   conversion.scratch_size = THAMES_TRANSPOSE_BLOCK;
++
++   util_dynarray_append(&subgraph->operations, conversion);
++}
++
++unsigned
++thames_lower_ensure_nchw_input(struct thames_subgraph *subgraph,
++                               const struct pipe_tensor *ptensor)
++{
++   const struct thames_tensor *tensor =
++      thames_find_tensor(subgraph, ptensor->index);
++   unsigned nchw;
++
++   assert(tensor);
++
++   if (tensor->layout != THAMES_LAYOUT_NHWC)
++      return ptensor->index;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, op) {
++      bool is_to_nchw = op->type == THAMES_OPERATION_TYPE_TO_NCHW;
++
++      if (is_to_nchw && op->input_idx[0] == ptensor->index)
++         return op->output_idx;
++   }
++
++   nchw = allocate_tensor_index(subgraph);
++   register_tensor(subgraph, nchw, ptensor, THAMES_LAYOUT_NCHW);
++
++   lower_conversion(subgraph, THAMES_OPERATION_TYPE_TO_NCHW, ptensor->index,
++                    nchw);
++
++   return nchw;
++}
++
++static unsigned
++count_tensors(const struct pipe_ml_operation *poperations, unsigned count)
++{
++   unsigned tensor_count = 0;
++
++   for (unsigned i = 0; i < count; i++) {
++      const struct pipe_ml_operation *poperation = &poperations[i];
++      const unsigned output_index = poperation->output_tensors[0]->index;
++
++      for (unsigned j = 0; j < poperation->input_count; j++) {
++         const unsigned input_index = poperation->input_tensors[j]->index;
++
++         tensor_count = MAX2(tensor_count, input_index + 1u);
++      }
++      tensor_count = MAX2(tensor_count, output_index + 1u);
++   }
++
++   return tensor_count;
++}
++
++static unsigned
++calc_scratch_size(const struct thames_subgraph *subgraph)
++{
++   unsigned size = 0;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, op)
++      size = MAX2(size, op->scratch_size);
++
++   return size;
++}
++
+ void
+ thames_lower_graph(struct thames_subgraph *subgraph,
+                    const struct pipe_ml_operation *poperations, unsigned count)
+ {
++   subgraph->tensor_index_count = count_tensors(poperations, count);
++
+    register_edges(subgraph, poperations, count);
++
++   for (unsigned i = 0; i < count; i++) {
++      const struct pipe_ml_operation *poperation = &poperations[i];
++      const struct pipe_tensor *pout = poperation->output_tensors[0];
++      unsigned out;
++
++      if (pout->is_external_output)
++         out = allocate_tensor_index(subgraph);
++      else
++         out = pout->index;
++
++      register_tensor(subgraph, out, pout, THAMES_LAYOUT_NCHW);
++
++      switch (poperation->type) {
++      default:
++         UNREACHABLE("Unsupported operation type");
++      }
++
++      if (pout->is_external_output)
++         lower_conversion(subgraph, THAMES_OPERATION_TYPE_FROM_NCHW, out,
++                          pout->index);
++   }
++
++   subgraph->scratch.size = calc_scratch_size(subgraph);
+ }
+diff --git a/src/gallium/drivers/thames/thames_lower.h b/src/gallium/drivers/thames/thames_lower.h
+index c425f3b..1d2c3a7 100644
+--- a/src/gallium/drivers/thames/thames_lower.h
++++ b/src/gallium/drivers/thames/thames_lower.h
+@@ -12,4 +12,7 @@ void thames_lower_graph(struct thames_subgraph *subgraph,
+                         const struct pipe_ml_operation *poperations,
+                         unsigned count);
+ 
++unsigned thames_lower_ensure_nchw_input(struct thames_subgraph *subgraph,
++                                        const struct pipe_tensor *ptensor);
++
+ #endif /* THAMES_LOWER_H */
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index b9298a6..b5f7afe 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -53,6 +53,7 @@ struct thames_subgraph {
+    struct util_dynarray operations;
+ 
+    struct util_dynarray tensors;
++   unsigned tensor_index_count;
+ 
+    struct util_dynarray in_handles;
+    struct util_dynarray out_handles;
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 18a097d..1aec357 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -13,6 +13,11 @@ enum thames_layout {
+    THAMES_LAYOUT_NCHW,
+ };
+ 
++enum thames_operation_type {
++   THAMES_OPERATION_TYPE_TO_NCHW,
++   THAMES_OPERATION_TYPE_FROM_NCHW,
++};
++
+ enum thames_region {
+    THAMES_REGION_CONSTANTS,
+    THAMES_REGION_IO,
+@@ -61,9 +66,13 @@ struct thames_tensor {
+ #define THAMES_MAX_INPUTS 2u
+ 
+ struct thames_operation {
++   enum thames_operation_type type;
++
+    unsigned input_idx[THAMES_MAX_INPUTS];
+    unsigned input_count;
+    unsigned output_idx;
++
++   unsigned scratch_size;
+ };
+ 
+ #endif /* THAMES_OPERATION_H */
+-- 
+2.55.0
+

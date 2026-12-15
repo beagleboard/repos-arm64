@@ -1,0 +1,95 @@
+From 9db90738216384549633929db781b96bdf9f0216 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 48/59] thames: Add depthwise convolutions to supported
+ operations
+
+For now just 3x3 with stride 1 and multiplier 1.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/thames_lower.c | 40 ++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index b4fe7c5..80e8ae2 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -371,6 +371,9 @@ conv_can_schedule(const struct thames_core_info *core_info,
+    copy_tensor_shape(&input, poperation->input_tensors[0], THAMES_LAYOUT_NCHW);
+    copy_tensor_shape(&output, poperation->output_tensors[0], THAMES_LAYOUT_NCHW);
+ 
++   if (poperation->conv.depthwise)
++      return thames_dw_schedule(core_info, &operation, &input, &output);
++
+    return thames_conv_schedule(core_info, &operation, &input, &output);
+ }
+ 
+@@ -431,8 +434,35 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+    }
+ 
+    if (poperation->conv.depthwise) {
+-      DBG("convolution: depthwise\n");
+-      return false;
++      const bool depth_multiplier_one = input->dims[3] == output->dims[3];
++      const unsigned stride = poperation->conv.stride_x;
++
++      if (!three_by_three) {
++         DBG("convolution: depthwise %ux%u kernel is not 3x3\n", kernel_height, kernel_width);
++         return false;
++      }
++
++      if (stride != 1u) {
++         DBG("convolution: depthwise stride %u is not 1\n", stride);
++         return false;
++      }
++
++      if (!depth_multiplier_one) {
++         DBG("convolution: depthwise depth multiplier is not 1\n");
++         return false;
++      }
++
++      if (poperation->conv.padding_top > 1u || poperation->conv.padding_left > 1u) {
++         DBG("convolution: depthwise padding top %u left %u is over one\n",
++             poperation->conv.padding_top, poperation->conv.padding_left);
++         return false;
++      }
++
++      if (!conv_can_schedule(core_info, poperation)) {
++         DBG("convolution: depthwise plane is not under the tile budget of %u\n",
++             core_info->dw_tile_budget);
++         return false;
++      }
+    }
+ 
+    if (!pointwise && !three_by_three) {
+@@ -465,7 +495,7 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+       return false;
+    }
+ 
+-   if (poperation->conv.stride_x != 1u) {
++   if (!poperation->conv.depthwise && poperation->conv.stride_x != 1u) {
+       if (output->dims[3] % THAMES_CONV_MMA_VECTOR != 0u) {
+          DBG("convolution: strided output channels %u are not a multiple of %u\n",
+              output->dims[3], THAMES_CONV_MMA_VECTOR);
+@@ -479,7 +509,7 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+       }
+    }
+ 
+-   if (poperation->conv.stride_x == 1u) {
++   if (!poperation->conv.depthwise && poperation->conv.stride_x == 1u) {
+       if (pointwise && !conv_is_padded_by(poperation, 0u)) {
+          DBG("convolution: 1x1 padding is not zero\n");
+          return false;
+@@ -527,7 +557,7 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+       return false;
+    }
+ 
+-   if (!conv_can_schedule(core_info, poperation)) {
++   if (!poperation->conv.depthwise && !conv_can_schedule(core_info, poperation)) {
+       DBG("convolution: tile is not under the budget of %u\n", core_info->conv_tile_budget);
+       return false;
+    }
+-- 
+2.55.0
+

@@ -1,0 +1,217 @@
+From c471279dcc91d33e777e645094b261bba3002fb9 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 33/59] thames: Lower 3x3 int8 convolution operations
+
+Take the Gallium operation and bring it into a thames_operation, a step
+closer to the HW by computing the parameters of the kernel that will
+execute the operation.
+
+These parameters will be used in upcoming commits to encode coefficients,
+program the HW units and as inputs to the DSP kernel.
+
+3x3 operations will need a way of walking over the inputs different that
+pointwise, as we don't walk the input activation byte per byte, but in a
+window according to the filter size.
+
+We reuse the rest of the kernel via helpers including the body of the
+loop.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_conv_emit.c |  4 +-
+ .../drivers/thames/codegen/thames_conv_priv.h |  6 ++
+ .../thames/codegen/thames_conv_schedule.c     | 76 ++++++++++++++++++-
+ src/gallium/drivers/thames/thames_operation.h |  8 ++
+ 4 files changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 1ef6c9b..146ec91 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -397,6 +397,7 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+                     struct thames_operation *operation,
+                     struct thames_kernel_buffer *kernel)
+ {
++   struct thames_conv *conv = &operation->conv;
+    const struct thames_tensor *input;
+    const struct thames_tensor *output;
+    struct thames_emitter emitter = {0};
+@@ -416,5 +417,6 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+ 
+    emit_bases(&emitter, subgraph, operation, input, output);
+ 
+-   thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
++   if (conv->walk == CONV_WALK_POINTWISE)
++      thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index bc89c7f..0290e11 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -126,6 +126,12 @@ conv_count_tile_planes(const struct thames_operation *operation)
+    return operation->ifm.channels;
+ }
+ 
++static inline unsigned
++conv_calc_window_reach(const struct thames_operation *operation, unsigned input_row_pitch)
++{
++   return operation->conv.padding.top * input_row_pitch + operation->conv.padding.left;
++}
++
+ static inline unsigned
+ conv_calc_pixel_blocks(unsigned pixels)
+ {
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+index 31eda01..f0fdfcb 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+@@ -11,6 +11,15 @@
+ #include "thames_codegen.h"
+ #include "thames_conv_priv.h"
+ 
++static enum conv_walk
++conv_choose_walk(const struct thames_operation *operation)
++{
++   if (operation->conv.window.height == 1u && operation->conv.window.width == 1u)
++      return CONV_WALK_POINTWISE;
++
++   return CONV_WALK_WINDOWED;
++}
++
+ static unsigned
+ calc_conv_panel_overread(const struct thames_conv *conv)
+ {
+@@ -67,6 +76,22 @@ calc_conv_pointwise_chunk_pixels(unsigned input_channels, unsigned plane_pixels,
+    return chunk;
+ }
+ 
++static unsigned
++calc_conv_windowed_last_plane_reach(unsigned window_reach, unsigned plane_pixels,
++                                    unsigned pitch)
++{
++   return MAX2(pitch, plane_pixels + window_reach);
++}
++
++static unsigned
++calc_conv_windowed_tile_volume(unsigned input_channels, unsigned window_reach,
++                               unsigned plane_pixels, unsigned pitch)
++{
++   const unsigned last_plane_reach = calc_conv_windowed_last_plane_reach(window_reach, plane_pixels, pitch);
++
++   return ALIGN_POT(pitch * (input_channels - 1u) + last_plane_reach, THAMES_CONV_TILE_ALIGN);
++}
++
+ static bool
+ conv_chunk_has_stores(const struct thames_conv *conv, unsigned pixels)
+ {
+@@ -99,7 +124,7 @@ schedule_pointwise_chunks(const struct thames_core_info *core_info,
+    tile_volume = calc_conv_pointwise_tile_volume(operation->ifm.channels, plane_pixels, conv->chunk_pixels);
+    conv->tile_pitch = calc_conv_pointwise_tile_pitch(plane_pixels, conv->chunk_pixels);
+    tile_size = tile_volume + THAMES_CONV_TILE_GUARD;
+-   conv->tile.range.size = tile_size;
++   conv->tile.range.size = conv->tile_lead_in + tile_size;
+ 
+    if (conv->remainder_pixels && !conv_chunk_has_stores(conv, conv->remainder_pixels))
+       return false;
+@@ -107,6 +132,33 @@ schedule_pointwise_chunks(const struct thames_core_info *core_info,
+    return conv_chunk_has_stores(conv, conv->chunk_pixels);
+ }
+ 
++static bool
++schedule_windowed_chunks(const struct thames_core_info *core_info,
++                         struct thames_operation *operation, unsigned window_reach,
++                         unsigned plane_pixels)
++{
++   struct thames_conv *conv = &operation->conv;
++   unsigned tile_volume;
++   unsigned tile_size;
++
++   conv->chunk_pixels = plane_pixels;
++   conv->full_chunks = 1u;
++   conv->remainder_pixels = 0u;
++
++   conv->tile_pitch = thames_calc_channel_pitch(plane_pixels);
++
++   tile_volume = calc_conv_windowed_tile_volume(operation->ifm.channels, window_reach, plane_pixels, conv->tile_pitch);
++   tile_size = tile_volume + THAMES_CONV_TILE_GUARD;
++
++   conv->tile_lead_in = ALIGN_POT(window_reach, THAMES_CONV_TILE_ALIGN);
++   conv->tile.range.size = conv->tile_lead_in + tile_size;
++
++   if (!conv_chunk_has_stores(conv, plane_pixels))
++      return false;
++
++   return tile_volume < core_info->conv_tile_budget;
++}
++
+ bool
+ thames_conv_schedule(const struct thames_core_info *core_info,
+                      struct thames_operation *operation,
+@@ -117,6 +169,8 @@ thames_conv_schedule(const struct thames_core_info *core_info,
+    const unsigned plane_pixels = output->shape.height * output->shape.width;
+    unsigned panel_size;
+ 
++   conv->walk = conv_choose_walk(operation);
++
+    conv->taps = conv->window.height * conv->window.width * operation->ifm.channels;
+ 
+    conv->input_banks = DIV_ROUND_UP(conv->taps, THAMES_CONV_BANK_ROWS);
+@@ -127,7 +181,21 @@ thames_conv_schedule(const struct thames_core_info *core_info,
+    panel_size = conv->panel_rows * conv->panel_pitch + calc_conv_panel_overread(conv);
+    conv->panel_size = ALIGN_POT(panel_size, THAMES_VECTOR_SIZE);
+ 
+-   assert(conv->padding.top == 0u && conv->padding.bottom == 0u);
+-   assert(conv->padding.left == 0u && conv->padding.right == 0u);
+-   return schedule_pointwise_chunks(core_info, operation, plane_pixels);
++   switch (conv->walk) {
++   case CONV_WALK_POINTWISE:
++      assert(conv->padding.top == 0u && conv->padding.bottom == 0u);
++      assert(conv->padding.left == 0u && conv->padding.right == 0u);
++      return schedule_pointwise_chunks(core_info, operation, plane_pixels);
++
++   case CONV_WALK_WINDOWED: {
++      const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++      const unsigned window_reach = conv_calc_window_reach(operation, row_pitch);
++
++      assert(conv->padding.top == 1u && conv->padding.bottom == 1u);
++      assert(conv->padding.left == 1u && conv->padding.right == 1u);
++      return schedule_windowed_chunks(core_info, operation, window_reach, plane_pixels);
++   }
++   }
++
++   UNREACHABLE("Unknown conv walk");
+ }
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 237828f..38a44b3 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -95,6 +95,11 @@ struct thames_block {
+    struct thames_address_range range;
+ };
+ 
++enum conv_walk {
++   CONV_WALK_POINTWISE,
++   CONV_WALK_WINDOWED,
++};
++
+ struct thames_conv {
+    struct thames_window window;
+    struct thames_padding padding;
+@@ -102,10 +107,13 @@ struct thames_conv {
+ 
+    struct thames_block panel;
+ 
++   unsigned tile_lead_in;
+    struct thames_block tile;
+ 
+    unsigned taps;
+ 
++   enum conv_walk walk;
++
+    unsigned input_banks;
+    unsigned channel_groups;
+ 
+-- 
+2.55.0
+

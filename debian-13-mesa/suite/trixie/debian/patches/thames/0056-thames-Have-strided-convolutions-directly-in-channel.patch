@@ -1,0 +1,214 @@
+From 65d99af2bb76f6260017f0d7398b770429ae601f Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Thu, 15 Oct 2026 11:17:20 +0200
+Subject: [PATCH 56/59] thames: Have strided convolutions directly in
+ channels-last
+
+For TFLite models in which tensors are channels-last, read the input
+panels in that order directly, not requiring a previous operation.
+
+This is very helpful in vision models in which the first operation deals
+with a whole RGB image.
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_conv_coefs.c        |  6 ++-
+ .../thames/codegen/thames_conv_config.c       | 47 ++++++++++++++++++-
+ .../drivers/thames/codegen/thames_conv_emit.c |  1 +
+ .../drivers/thames/codegen/thames_conv_priv.h |  3 ++
+ .../thames/codegen/thames_conv_schedule.c     |  5 +-
+ src/gallium/drivers/thames/thames_lower.c     | 24 +++++++++-
+ src/gallium/drivers/thames/thames_operation.h |  2 +
+ 7 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_coefs.c b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+index f396b11..135e123 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+@@ -32,9 +32,13 @@ conv_calc_tap_index(const struct thames_operation *operation, unsigned window_ro
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned window_area = conv->window.height * conv->window.width;
+    const unsigned window_offset = window_row * conv->window.width + window_column;
++   const unsigned row_offset = window_column * operation->ifm.channels + input_channel;
+    unsigned tap_index;
+ 
+-   tap_index = input_channel * window_area + window_offset;
++   if (conv->input_is_nhwc)
++      tap_index = window_row * THAMES_CONV_MMA_VECTOR + row_offset;
++   else
++      tap_index = input_channel * window_area + window_offset;
+ 
+    return tap_index;
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index a0a9054..9f195ad 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -231,6 +231,9 @@ build_mma_config(__HWA_CONFIG_REG_v1 *config, const struct thames_conv *conv)
+    config->B_BRSTPER = THAMES_CONV_BANK_ROWS;
+    config->B_BTYPE = __MMA_B_CONFIG_SIZE8;
+ 
++   if (conv->input_is_nhwc)
++      config->B_ORDER = __MMA_B_CONFIG_COL;
++
+    config->C_ATYPE = __MMA_C_CONFIG_ATYPE_SA;
+    config->C_ARF_C7 = 1;
+    config->C_BTYPE = __MMA_C_CONFIG_BTYPE_INT8;
+@@ -410,6 +413,42 @@ build_strided_activations_template(__SE_TEMPLATE_v2 *template,
+    template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
+ }
+ 
++static void
++build_strided_nhwc_activations_template(__SE_TEMPLATE_v2 *template,
++                                        const struct thames_operation *operation,
++                                        const struct thames_tensor *input,
++                                        unsigned rows, unsigned blocks,
++                                        unsigned chunk_reach)
++{
++   const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++   const unsigned pixel_step = operation->conv.window.stride_width * operation->ifm.channels;
++
++   template->ICNT0 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT1 = THAMES_CONV_BLOCK_PIXELS;
++   template->DIM1 = pixel_step;
++   template->ICNT2 = operation->conv.window.height;
++   template->DIM2 = row_pitch;
++   template->ICNT3 = blocks;
++   template->DIM3 = THAMES_CONV_BLOCK_PIXELS * pixel_step;
++   template->ICNT4 = rows;
++   template->DIM4 = row_pitch * operation->conv.window.stride_height;
++   template->ICNT5 = 1;
++
++   template->DECDIM1 = __SE_DECDIM_DIM3;
++   template->DECDIM1SD = __SE_DECDIMSD_DIM1;
++   template->DECDIM1_WIDTH = row_pitch;
++   template->DECDIM2 = __SE_DECDIM_DIM4;
++   template->DECDIM2SD = __SE_DECDIMSD_DIM2;
++   template->DECDIM2_WIDTH = chunk_reach;
++
++   template->FILLVAL = __SE_FILLVAL_USER;
++
++   template->ELETYPE = __SE_ELETYPE_8BIT;
++   template->VECLEN = __SE_VECLEN_32ELEMS;
++   template->DIMFMT = __SE_DIMFMT_5D;
++   template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
++}
++
+ static void
+ build_strided_store_template(__SA_TEMPLATE_v1 *template,
+                              const struct thames_conv *conv,
+@@ -494,7 +533,13 @@ build_strided_chunk_configs(struct thames_subgraph *subgraph,
+    configs = alloc_conv_configs(subgraph, chunk);
+ 
+    build_strided_weights_template(&configs->weights_template, conv, rows, output_blocks);
+-   build_strided_activations_template(&configs->activations_template, operation, input, rows, output_blocks, chunk_reach);
++
++   if (conv->input_is_nhwc) {
++      build_strided_nhwc_activations_template(&configs->activations_template, operation, input, rows, output_blocks, chunk_reach);
++   } else {
++      build_strided_activations_template(&configs->activations_template, operation, input, rows, output_blocks, chunk_reach);
++   }
++
+    build_strided_store_template(&configs->store_template, conv, output, rows, output_blocks);
+ 
+    build_table_template(&configs->bias_table_template, conv, 1u, THAMES_CONV_BANK_ROWS, CONV_BIAS_ROW, __SA_VECLEN_8ELEMS);
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index e708f92..10a394d 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -504,6 +504,7 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+    output = thames_find_tensor(subgraph, operation->output_idx);
+ 
+    assert(input && output);
++   assert(thames_tensor_is_host_edge(subgraph, input) == conv->input_is_nhwc);
+    assert(!thames_tensor_is_host_edge(subgraph, output));
+ 
+    thames_conv_build_configs(subgraph, operation, chunks, input, output);
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index b81c106..3ef6c20 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -126,6 +126,9 @@ struct conv_configs {
+ static inline unsigned
+ conv_count_tile_planes(const struct thames_operation *operation)
+ {
++   if (operation->conv.input_is_nhwc)
++      return 1u;
++
+    return operation->ifm.channels;
+ }
+ 
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+index b87ce2d..8f0bc34 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+@@ -260,7 +260,10 @@ thames_conv_schedule(const struct thames_core_info *core_info,
+ 
+    conv->walk = conv_choose_walk(operation);
+ 
+-   conv->taps = conv->window.height * conv->window.width * operation->ifm.channels;
++   if (conv->input_is_nhwc)
++      conv->taps = conv->window.height * THAMES_CONV_MMA_VECTOR;
++   else
++      conv->taps = conv->window.height * conv->window.width * operation->ifm.channels;
+ 
+    conv->input_banks = DIV_ROUND_UP(conv->taps, THAMES_CONV_BANK_ROWS);
+    conv->channel_groups = DIV_ROUND_UP(operation->ofm.channels, THAMES_CONV_BANK_ROWS);
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index ced9163..84789bb 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -582,6 +582,23 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+    return true;
+ }
+ 
++static bool
++conv_can_read_nhwc(struct thames_subgraph *subgraph,
++                   const struct pipe_tensor *pinput,
++                   const struct thames_operation *operation)
++{
++   const struct thames_tensor *tensor = thames_find_tensor(subgraph, pinput->index);
++   const unsigned window_row_size = operation->conv.window.width * pinput->dims[3];
++
++   if (tensor->layout != THAMES_LAYOUT_NHWC || tensor->is_external_output)
++      return false;
++
++   if (operation->conv.window.stride_height == 1u && operation->conv.window.stride_width == 1u)
++      return false;
++
++   return window_row_size <= THAMES_CONV_MMA_VECTOR;
++}
++
+ static unsigned
+ calc_tile_scratch_size(const struct thames_subgraph *subgraph,
+                        unsigned tile_demand)
+@@ -610,7 +627,12 @@ lower_conv(struct thames_subgraph *subgraph,
+ 
+    copy_conv_shape(&operation, poperation);
+ 
+-   operation.input_idx[0] = thames_lower_ensure_nchw_input(subgraph, pinput);
++   conv->input_is_nhwc = conv_can_read_nhwc(subgraph, pinput, &operation);
++
++   if (conv->input_is_nhwc)
++      operation.input_idx[0] = pinput->index;
++   else
++      operation.input_idx[0] = thames_lower_ensure_nchw_input(subgraph, pinput);
+ 
+    input = thames_find_tensor(subgraph, operation.input_idx[0]);
+    output = thames_find_tensor(subgraph, out);
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index d0fd69c..815342e 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -132,6 +132,8 @@ struct thames_conv {
+ 
+    unsigned taps;
+ 
++   bool input_is_nhwc;
++
+    enum conv_walk walk;
+ 
+    unsigned input_banks;
+-- 
+2.55.0
+

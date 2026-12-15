@@ -1,0 +1,160 @@
+From df9f9ab1aa8154a0a0c64e991fa6ee0af88aa137 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 10/59] teflon/tests: Add detection mode for MobileDet
+
+For models such as MobileDet that output a ranked detection list, a
+small change in the detection confidences can cause these to be sorted
+differently, thus causing a big change in numerical output when there
+wouldn't be a significant change from the user point of view.
+
+So add a mode that will take into account the semantics of the outputs
+of such models so regressions can be properly detected.
+
+Generated-by: LLM
+---
+ src/gallium/targets/teflon/test_teflon.cpp | 113 ++++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/targets/teflon/test_teflon.cpp b/src/gallium/targets/teflon/test_teflon.cpp
+index e24b3ea..f0b10ec 100644
+--- a/src/gallium/targets/teflon/test_teflon.cpp
++++ b/src/gallium/targets/teflon/test_teflon.cpp
+@@ -4,7 +4,9 @@
+  */
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <fcntl.h>
+ #include <filesystem>
+ #include <fstream>
+@@ -22,6 +24,111 @@
+ 
+ #define TOLERANCE 6
+ 
++/* A class score's step. */
++#define FLOAT_SCORE_PER_STEP 0.0121
++
++/* Two detections are the same object when their boxes overlap this much. */
++#define DETECTION_IOU 0.5
++
++/*
++ * A model's outputs are a TFLite_Detection_PostProcess detection list when
++ * there are four of them -- boxes, classes, scores and a count -- with that
++ * op's float32 types and shapes.
++ */
++static bool
++is_detection_output(const size_t *sizes, const TfLiteType *types, size_t num_outputs)
++{
++   return num_outputs == 4 && types[0] == kTfLiteFloat32 &&
++          types[1] == kTfLiteFloat32 && types[2] == kTfLiteFloat32 &&
++          types[3] == kTfLiteFloat32 && sizes[3] == 1 && sizes[1] == sizes[2] &&
++          sizes[0] == 4 * sizes[1];
++}
++
++/* Intersection-over-union of two [ymin, xmin, ymax, xmax] boxes. */
++static double
++box_iou(const float *a, const float *b)
++{
++   double y0 = std::max(a[0], b[0]), x0 = std::max(a[1], b[1]);
++   double y1 = std::min(a[2], b[2]), x1 = std::min(a[3], b[3]);
++   double inter = std::max(0.0, y1 - y0) * std::max(0.0, x1 - x0);
++   double area_a = double(a[2] - a[0]) * double(a[3] - a[1]);
++   double area_b = double(b[2] - b[0]) * double(b[3] - b[1]);
++
++   return inter / (area_a + area_b - inter + 1e-9);
++}
++
++/*
++ * Count the detections of @from that no detection of @against matches: one of
++ * the same class, overlapping at DETECTION_IOU, and scoring within the
++ * tolerance.  A detection within a tolerance step of its run's lowest score is
++ * not counted, a step there deciding only whether it makes the list.
++ */
++static size_t
++unmatched_detections(void **from, void **against, unsigned tolerance,
++                     size_t *class_mismatches)
++{
++   const float *boxes = (const float *)from[0], *classes = (const float *)from[1];
++   const float *scores = (const float *)from[2];
++   const float *other_boxes = (const float *)against[0];
++   const float *other_classes = (const float *)against[1];
++   const float *other_scores = (const float *)against[2];
++   size_t count = (size_t)((const float *)from[3])[0];
++   size_t other_count = (size_t)((const float *)against[3])[0];
++   double score_tolerance = tolerance * FLOAT_SCORE_PER_STEP;
++   double floor = count ? scores[count - 1] + score_tolerance : 0.0;
++   size_t unmatched = 0;
++
++   for (size_t i = 0; i < count; i++) {
++      bool matched = false;
++      bool class_differs = false;
++
++      for (size_t j = 0; j < other_count && !matched; j++) {
++         double score_diff = std::fabs(double(scores[i]) - double(other_scores[j]));
++         double iou = box_iou(boxes + 4 * i, other_boxes + 4 * j);
++
++         matched = score_diff <= score_tolerance && iou >= DETECTION_IOU;
++         if (matched)
++            class_differs = classes[i] != other_classes[j];
++      }
++
++      if (matched && class_differs)
++         (*class_mismatches)++;
++
++      if (!matched && scores[i] > floor) {
++         printf("   unmatched: class %g score %g box [%g %g %g %g]\n",
++                classes[i], scores[i], boxes[4 * i], boxes[4 * i + 1],
++                boxes[4 * i + 2], boxes[4 * i + 3]);
++         unmatched++;
++      }
++   }
++
++   return unmatched;
++}
++
++/*
++ * Match the two runs' detection lists both ways and return the number with no
++ * counterpart.  TFLite_Detection_PostProcess lists detections by descending
++ * score, so a step that reorders them defeats an index-by-index comparison.
++ */
++static size_t
++compare_detections(void **cpu, void **npu, unsigned tolerance)
++{
++   size_t cpu_count = (size_t)((const float *)cpu[3])[0];
++   size_t npu_count = (size_t)((const float *)npu[3])[0];
++   size_t class_mismatches = 0;
++   size_t unmatched_from_cpu = unmatched_detections(cpu, npu, tolerance, &class_mismatches);
++   size_t unmatched_from_npu = unmatched_detections(npu, cpu, tolerance, &class_mismatches);
++   size_t unmatched = unmatched_from_cpu + unmatched_from_npu;
++   double score_tolerance = tolerance * FLOAT_SCORE_PER_STEP;
++
++   printf("detections: %zu from the CPU, %zu from the NPU, %zu unmatched, %zu "
++          "class mismatches, at IoU %g and %g of score\n",
++          cpu_count, npu_count, unmatched, class_mismatches, DETECTION_IOU,
++          score_tolerance);
++
++   return unmatched;
++}
++
+ static void
+ test_model(void *buf, size_t buf_size, std::string cache_dir, unsigned tolerance)
+ {
+@@ -61,7 +168,11 @@ test_model(void *buf, size_t buf_size, std::string cache_dir, unsigned tolerance
+       }
+    }
+ 
+-   for (size_t i = 0; i < num_outputs; i++) {
++   bool detection = is_detection_output(output_sizes, output_types, num_outputs);
++   if (detection && compare_detections(cpu_output, npu_output, tolerance) != 0)
++      FAIL();
++
++   for (size_t i = 0; i < num_outputs && !detection; i++) {
+       for (size_t j = 0; j < output_sizes[i]; j++) {
+          switch (output_types[i]) {
+          case kTfLiteFloat32: {
+-- 
+2.55.0
+

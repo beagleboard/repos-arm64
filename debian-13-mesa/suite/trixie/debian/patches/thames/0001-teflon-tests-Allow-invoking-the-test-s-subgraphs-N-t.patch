@@ -1,0 +1,71 @@
+From eada96f2e01f1a6d02b5f7a48d5e60fe13126552 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Mon, 12 Oct 2026 15:22:46 +0200
+Subject: [PATCH 01/59] teflon/tests: Allow invoking the test's subgraphs N
+ times
+
+Add a TEFLON_TEST_INVOKES env var for specifying how many times a invoke
+is repeated, so we can measure warm invoke times. Otherwise the default
+remains 1 iteration.
+
+Generated-by: LLM
+---
+ src/gallium/targets/teflon/test_executor.cpp | 21 +++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/targets/teflon/test_executor.cpp b/src/gallium/targets/teflon/test_executor.cpp
+index d7f55d2..6872fd7 100644
+--- a/src/gallium/targets/teflon/test_executor.cpp
++++ b/src/gallium/targets/teflon/test_executor.cpp
+@@ -8,6 +8,7 @@
+ #include <dlfcn.h>
+ #include <filesystem>
+ #include <fstream>
++#include <inttypes.h>
+ #include <stdio.h>
+ #include <type_traits>
+ #include <vector>
+@@ -22,6 +23,7 @@
+ #include "tflite-ref-ops.h"
+ 
+ #include "util/os_misc.h"
++#include "util/os_time.h"
+ 
+ static float
+ randf(float min, float max)
+@@ -89,6 +91,15 @@ cache_is_enabled(void)
+    return os_get_option("TEFLON_ENABLE_CACHE");
+ }
+ 
++static unsigned
++invoke_count(void)
++{
++   const char *option = os_get_option("TEFLON_TEST_INVOKES");
++   int count = option ? atoi(option) : 1;
++
++   return count > 0 ? count : 1;
++}
++
+ void *
+ read_buf(const char *path, size_t *buf_size)
+ {
+@@ -188,7 +199,15 @@ run_model(TfLiteModel *model, enum executor executor, void ***input, size_t *num
+    output_cache << cache_dir << "/" << "output-" << 0 << ".data";
+ 
+    if (executor == EXECUTOR_NPU || !cache_is_enabled() || !std::filesystem::exists(output_cache.str())) {
+-      EXPECT_EQ(TfLiteInterpreterInvoke(interpreter), kTfLiteOk);
++      unsigned invokes = executor == EXECUTOR_NPU ? invoke_count() : 1;
++
++      for (unsigned i = 0; i < invokes; i++) {
++         int64_t start = os_time_get_nano();
++
++         EXPECT_EQ(TfLiteInterpreterInvoke(interpreter), kTfLiteOk);
++         printf("invoke %u of %u: %" PRId64 " us\n", i + 1, invokes,
++                (os_time_get_nano() - start) / 1000);
++      }
+    }
+ 
+    *num_outputs = TfLiteInterpreterGetOutputTensorCount(interpreter);
+-- 
+2.55.0
+

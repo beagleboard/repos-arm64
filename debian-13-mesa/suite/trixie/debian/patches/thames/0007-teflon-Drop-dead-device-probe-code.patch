@@ -1,0 +1,37 @@
+From 5b3d955985fa6eaa9639267e5bdd84afa64417bb Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 4 Nov 2026 10:02:33 +0100
+Subject: [PATCH 07/59] teflon: Drop dead device probe code
+
+Probably remnants from when Teflon only supported etnaviv.
+
+Generated-by: LLM
+---
+ src/gallium/frontends/teflon/tfl_device.c | 5 -----
+ 1 file changed, 5 deletions(-)
+
+diff --git a/src/gallium/frontends/teflon/tfl_device.c b/src/gallium/frontends/teflon/tfl_device.c
+index eb69fa9..60efde0 100644
+--- a/src/gallium/frontends/teflon/tfl_device.c
++++ b/src/gallium/frontends/teflon/tfl_device.c
+@@ -1689,17 +1689,12 @@ tflite_plugin_create_delegate(char **options_keys,
+                               void (*report_error)(const char *))
+ {
+    struct teflon_delegate *delegate = (struct teflon_delegate *)calloc(1, sizeof(*delegate));
+-   struct pipe_loader_device **devs;
+ 
+    delegate->base.flags = kTfLiteDelegateFlagsAllowDynamicTensors | kTfLiteDelegateFlagsRequirePropagatedShapes;
+    delegate->base.Prepare = &PrepareDelegate;
+    delegate->base.CopyFromBufferHandle = &CopyFromBufferHandle;
+    delegate->base.FreeBufferHandle = &FreeBufferHandle;
+ 
+-   int n = pipe_loader_probe(NULL, 0, false);
+-   devs = (struct pipe_loader_device **)malloc(sizeof(*devs) * n);
+-   pipe_loader_probe(devs, n, false);
+-
+    delegate->dev = find_accel_device();
+    if (delegate->dev == NULL)
+       delegate->dev = find_drm_device();
+-- 
+2.55.0
+

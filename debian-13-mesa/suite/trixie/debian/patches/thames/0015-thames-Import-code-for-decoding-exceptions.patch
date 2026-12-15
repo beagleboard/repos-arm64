@@ -1,0 +1,346 @@
+From ee97b296fb4ac16717afddb037dc4429dc910b25 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 30 Sep 2026 16:53:49 +0200
+Subject: [PATCH 15/59] thames: Import code for decoding exceptions
+
+Just an extract, taken from TI's J722S SDK.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/c7x_exception.h | 324 +++++++++++++++++++++
+ 1 file changed, 324 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/c7x_exception.h
+
+diff --git a/src/gallium/drivers/thames/c7x_exception.h b/src/gallium/drivers/thames/c7x_exception.h
+new file mode 100644
+index 0000000..c769749
+--- /dev/null
++++ b/src/gallium/drivers/thames/c7x_exception.h
+@@ -0,0 +1,324 @@
++/*
++ *  Copyright (C) 2018-2021 Texas Instruments Incorporated
++ *
++ *  Redistribution and use in source and binary forms, with or without
++ *  modification, are permitted provided that the following conditions
++ *  are met:
++ *
++ *    Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ *
++ *    Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the
++ *    distribution.
++ *
++ *    Neither the name of Texas Instruments Incorporated nor the names of
++ *    its contributors may be used to endorse or promote products derived
++ *    from this software without specific prior written permission.
++ *
++ *  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ *  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ *  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ *  A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ *  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ *  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ *  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ *  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ *  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ *  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ *  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++/*
++ * Copyright (c) 2014-2026 Texas Instruments Incorporated
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * *  Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ *
++ * *  Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * *  Neither the name of Texas Instruments Incorporated nor the names of
++ *    its contributors may be used to endorse or promote products derived
++ *    from this software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
++ * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
++ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
++ * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
++ * EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++
++#ifndef C7X_EXCEPTION_H
++#define C7X_EXCEPTION_H
++
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "util/log.h"
++
++/* IERRPFX */
++#define Exception_IERRPFX (0x00000001)
++
++/* IERRIFX */
++#define Exception_IERRIFX (0x00000002)
++
++/* IERRFPX */
++#define Exception_IERRFPX (0x00000004)
++
++/* IERREPX */
++#define Exception_IERREPX (0x00000008)
++
++/* IERROPX */
++#define Exception_IERROPX (0x00000010)
++
++/* IERRRCX */
++#define Exception_IERRRCX (0x00000020)
++
++/* IERRRAX */
++#define Exception_IERRRAX (0x00000040)
++
++/* IERRPRX */
++#define Exception_IERRPRX (0x00000080)
++
++/* IERRLBX */
++#define Exception_IERRLBX (0x00000100)
++
++/* IERRMSX */
++#define Exception_IERRMSX (0x00000200)
++
++/* IERRDFX */
++#define Exception_IERRDFX (0x00000400)
++
++/* IERRSEX */
++#define Exception_IERRSEX (0x00000800)
++
++/* IERREXX */
++#define Exception_IERREXX (0x00001000)
++
++/* IERRADX */
++#define Exception_IERRADX (0x00002000)
++
++/* IERRMMX */
++#define Exception_IERRMMX (0x00004000)
++
++struct c7x_exception_state {
++   uint64_t ierr;
++   uint64_t iesr;
++};
++
++static inline void
++c7x_exception_log_line(const char *format, ...)
++{
++   char line[128];
++   va_list args;
++
++   va_start(args, format);
++   vsnprintf(line, sizeof(line), format, args);
++   va_end(args);
++
++   line[strcspn(line, "\r\n")] = '\0';
++   mesa_loge("%s", line);
++}
++
++#define DebugP_log c7x_exception_log_line
++
++static inline void
++c7x_exception_log_internal(struct c7x_exception_state Exception_Module_state)
++{
++    unsigned int ierr;
++    unsigned int iesr19_16;
++    unsigned int iesr15_0;
++
++        iesr19_16 = (Exception_Module_state.iesr & (uint64_t)0xf0000) >> ((uint64_t)16);
++        iesr15_0 = Exception_Module_state.iesr & (uint64_t)0xffff;
++        ierr = Exception_Module_state.ierr;
++
++        if ((ierr & (uint64_t)Exception_IERRPFX) != 0U) {
++            DebugP_log("  Page fault exception:\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    uTLB Fault, cpu_pmc_rstatus[10:0]=0x%x\r\n",
++                              iesr15_0 & (uint64_t)0x7ff);
++                break;
++              case 1:
++                DebugP_log("    .D1 or .D2 uTLB lookup fault, Non-speculative load\r\n");
++                DebugP_log("    utlb_rstatus=0x%x\r\n", iesr15_0);
++                break;
++              case 2:
++                DebugP_log("    .D1 or .D2 uTLB lookup fault, Speculative load\r\n");
++                DebugP_log("    utlb_rstatus=0x%x\r\n", iesr15_0);
++                break;
++              case 3:
++                DebugP_log("    uTLB Fault, cpu_se_N_rstatus[10:0]=0x%x\r\n",
++                              iesr15_0 & (uint64_t)0x7ff);
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERRIFX) != 0U) {
++            DebugP_log("  Instruction fetch exception, cpu_pmc_rstatus[2:0]=0x%x\r\n",
++                          iesr15_0 & (uint64_t)0x7);
++        }
++        if ((ierr & (uint64_t)Exception_IERRFPX) != 0U) {
++            DebugP_log("  Fetch packet exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERREPX) != 0U) {
++            DebugP_log("  Execute packet exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERROPX) != 0U) {
++            DebugP_log("  Illegal opcode exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERRRCX) != 0U) {
++            DebugP_log("  Resource conflict exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERRRAX) != 0U) {
++            DebugP_log("  Resource access exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    *SE access when stream is not open\r\n");
++                break;
++              case 1:
++                DebugP_log("    SESAVE or SERSTR while stream is open\r\n");
++                break;
++              case 2:
++                DebugP_log("    LUT ,HIST when the access bit = 0\r\n");
++                DebugP_log("    Histogram Base CR #: %d\r\n", iesr15_0);
++                break;
++              case 3:
++                DebugP_log("    ECR Non-zero Rstatus except for rstatus == 2 (permission violation)\r\n");
++                DebugP_log("    cpu_to_ecr_status=0x%x\r\n", iesr15_0);
++                break;
++              case 4:
++                DebugP_log("    DSWBP when SWBP en == 0\r\n");
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERRPRX) != 0U) {
++            DebugP_log("  Privilege exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    Internal MVC permission violation\r\n");
++                break;
++              case 1:
++                DebugP_log("    External MVC permission violation\r\n");
++                DebugP_log("    cpu_to_ecr_status=0x%x\r\n", iesr15_0);
++                break;
++              case 2:
++                DebugP_log("    Invalid Permissions for given opcode\r\n");
++                break;
++              case 3:
++                DebugP_log("    Illegal RETE/RETS execution\r\n");
++                break;
++              case 4:
++                DebugP_log("    ECSP addressing mode attempted as a user\r\n");
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERRLBX) != 0U) {
++            DebugP_log("  Loop buffer exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERRMSX) != 0U) {
++            DebugP_log("  Missed stall exception\r\n");
++        }
++        if ((ierr & (uint64_t)Exception_IERRDFX) != 0U) {
++            DebugP_log("  Data fetch exception\r\n");
++            DebugP_log("  cpu_dmc_X_rstatus[2:0]=0x%x\r\n", iesr15_0 & (uint64_t)0x7);
++        }
++        if ((ierr & (uint64_t)Exception_IERRSEX) != 0U) {
++            DebugP_log("  Streaming engine exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    L2 Return Error, cpu_se_N_rstatus[2:0]=0x%x\r\n",
++                              iesr15_0 & (uint64_t)0x7);
++                break;
++              case 1:
++                DebugP_log("    SE Internal Error, cpu_se_N_rstatus[2:0]=0x%x\r\n",
++                              iesr15_0 & (uint64_t)0x7);
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERREXX) != 0U) {
++            DebugP_log("  Execution exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    Executing PROT-mode only instructions in UNPROT mode\r\n");
++                break;
++              case 1:
++                DebugP_log("    Division by zero\r\n");
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERRADX) != 0U) {
++            DebugP_log("  Address exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    Out-of-range address on DMC memory address\r\n");
++                break;
++              case 1:
++                DebugP_log("    Out-of-range address on CR memory address\r\n");
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++        if ((ierr & (uint64_t)Exception_IERRMMX) != 0U) {
++            DebugP_log("  MMA exception\r\n");
++            switch (iesr19_16) {
++              case 0:
++                DebugP_log("    MMA instruction when MMA isn't present\r\n");
++                break;
++              case 1:
++                DebugP_log("    MMA instruction when MMA isn't active\r\n");
++                break;
++              case 2:
++                DebugP_log("    MMA status error\r\n");
++	        DebugP_log("    mma_rstatus=0x%x\r\n", iesr15_0);
++                break;
++              default:
++                DebugP_log("    unknown sub-type, iesr[19:16]=0x%x\r\n",
++                              iesr19_16);
++                break;
++            }
++        }
++}
++
++#endif /* C7X_EXCEPTION_H */
+-- 
+2.55.0
+

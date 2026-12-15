@@ -1,0 +1,389 @@
+From 5c73cdee806f4f6ee682355820abf5162277c3b5 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 49/59] thames: Implement stride-2 depthwise convolutions
+
+We compute a stride-1 depthwise convolution but only store the values
+that belong to a stride-2.
+
+For this, add a variant of the store SA to skip values.
+
+Also, during the ramp, steady and drain parts of the software-pipelined
+loop, skip unwanted results with a vector permutation instruction.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_dw_config.c | 86 +++++++++++++++--
+ .../drivers/thames/codegen/thames_dw_emit.c   | 94 ++++++++++++++++---
+ .../drivers/thames/codegen/thames_dw_priv.h   | 36 +++++++
+ src/gallium/drivers/thames/thames_lower.c     |  2 +-
+ 4 files changed, 197 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_config.c b/src/gallium/drivers/thames/codegen/thames_dw_config.c
+index 9165080..7175efc 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_config.c
+@@ -208,22 +208,72 @@ build_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *
+ }
+ 
+ static void
+-build_narrow_store_template(__SA_TEMPLATE_v1 *template,
+-                            const struct thames_operation *operation)
++build_narrow_decimating_store_template(__SA_TEMPLATE_v1 *template,
++                                       const struct thames_operation *operation)
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned output_pitch = conv->output_plane_pitch;
+    const unsigned pair_count = conv->chunk_channels / 2u;
++   const unsigned output_width = operation->ofm.width;
++   const unsigned output_height = operation->ofm.height;
++   const unsigned kept_plane = output_height * output_width;
++   const unsigned padded_pairs = (dw_calc_padded_height(operation) + 1u) / 2u;
++   unsigned drop_keep_stride;
++   unsigned decdim3_width;
++   unsigned decdim3_dim;
++   unsigned decdim3_sd;
++
++   if (dw_choose_row_phase(operation) == 1u) {
++      drop_keep_stride = 0u;
++      decdim3_width = conv->chunk_channels * output_pitch;
++      decdim3_dim = __SA_DECDIM_DIM5;
++      decdim3_sd = __SA_DECDIMSD_DIM2;
++   } else {
++      drop_keep_stride = output_width;
++      decdim3_width = output_width;
++      decdim3_dim = __SA_DECDIM_DIM2;
++      decdim3_sd = __SA_DECDIMSD_DIM0;
++   }
+ 
+    build_store_template(template, operation);
+ 
++   template->ICNT1 = 2u;
++   template->ICNT3 = padded_pairs;
+    template->ICNT5 = pair_count;
+-   template->DIM2 = (int)output_pitch;
++   template->DIM1 = (int)output_pitch;
++   template->DIM2 = (int)drop_keep_stride;
++   template->DIM3 = (int)output_width;
+    template->DIM5 = 2 * (int)output_pitch;
++   template->DECDIM1_WIDTH = kept_plane;
++   template->DECDIM2_WIDTH = output_width;
++   template->DECDIM3_WIDTH = decdim3_width;
++   template->DECDIM3 = decdim3_dim;
++   template->DECDIM1SD = __SA_DECDIMSD_DIM0;
+    template->DECDIM2SD = __SA_DECDIMSD_DIM0;
+-   template->DECDIM3_WIDTH = conv->chunk_channels * output_pitch;
+-   template->DECDIM3 = __SA_DECDIM_DIM5;
+-   template->DECDIM3SD = __SA_DECDIMSD_DIM2;
++   template->DECDIM3SD = decdim3_sd;
++}
++
++static void
++build_narrow_store_template(__SA_TEMPLATE_v1 *template,
++                            const struct thames_operation *operation)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned output_pitch = conv->output_plane_pitch;
++   const unsigned pair_count = conv->chunk_channels / 2u;
++
++   if (conv->window.stride_width == 2u) {
++      build_narrow_decimating_store_template(template, operation);
++   } else {
++      build_store_template(template, operation);
++
++      template->ICNT5 = pair_count;
++      template->DIM2 = (int)output_pitch;
++      template->DIM5 = 2 * (int)output_pitch;
++      template->DECDIM2SD = __SA_DECDIMSD_DIM0;
++      template->DECDIM3_WIDTH = conv->chunk_channels * output_pitch;
++      template->DECDIM3 = __SA_DECDIM_DIM5;
++      template->DECDIM3SD = __SA_DECDIMSD_DIM2;
++   }
+ }
+ 
+ static void
+@@ -232,6 +282,8 @@ build_wide_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operat
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned output_pitch = conv->output_plane_pitch;
+ 
++   assert(conv->window.stride_width == 1u);
++
+    build_store_template(template, operation);
+ 
+    template->ICNT5 = conv->chunk_channels;
+@@ -454,6 +506,24 @@ build_tile_write_template(__SA_TEMPLATE_v1 *template, const struct thames_operat
+    template->DIMFMT = __SA_DIMFMT_3D;
+ }
+ 
++static void
++build_column_select(struct thames_subgraph *subgraph, const struct thames_operation *operation,
++                    struct dw_chunk *chunk)
++{
++   const unsigned phase = dw_choose_column_phase(operation);
++   uint8_t *select;
++   unsigned slot;
++   unsigned index;
++
++   slot = thames_allocate_constants(subgraph, DW_VPERM_CONTROL_SIZE, DW_VPERM_CONTROL_SIZE);
++   select = (uint8_t *)(subgraph->constants_data + slot);
++
++   for (index = 0; index < DW_VPERM_CONTROL_SIZE; index++)
++      select[index] = (uint8_t)(2u * index + phase);
++
++   chunk->column_select = slot;
++}
++
+ void
+ thames_dw_build_configs(struct thames_subgraph *subgraph,
+                         const struct thames_operation *operation, struct dw_chunk *chunk,
+@@ -501,8 +571,12 @@ thames_dw_build_configs(struct thames_subgraph *subgraph,
+ 
+    chunk->fill = (unsigned)(uint8_t)input->zero_point;
+    chunk->activations_offset = -(int)(dw_calc_border_top(operation) * operation->ifm.width + dw_calc_border_left(operation));
++   chunk->decimate = conv->window.stride_width == 2u;
+ 
+    chunk->taps = conv->window.height * conv->window.width;
+    chunk->window_height = conv->window.height;
+    chunk->stores = dw_store_count(operation);
++
++   if (chunk->decimate)
++      build_column_select(subgraph, operation, chunk);
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_emit.c b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+index 75d2a83..a7ad1c0 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+@@ -24,6 +24,15 @@ dw_set_loop_branch(struct thames_emitter *emitter, unsigned loop)
+    thames_emit_patch_branch(emitter, thames_emit_position(emitter) - 1, loop);
+ }
+ 
++static unsigned
++dw_steady_words(const struct dw_chunk *chunk)
++{
++   if (chunk->decimate)
++      return DW_STEADY_WORDS_DECIMATE;
++
++   return DW_STEADY_WORDS;
++}
++
+ static unsigned
+ dw_warm_basis(const struct dw_chunk *chunk)
+ {
+@@ -162,15 +171,23 @@ thames_dw_open_units(struct thames_emitter *emitter, const struct dw_chunk *chun
+    EMIT(VLD4D(D1, THAMES_UNITS_REG_CONFIGS_BASE,
+               DW_CONFIGS_OFFSET(bias_word), VBM3));
+    thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++
++   if (chunk->decimate) {
++      EMIT(VLD32B(D1, THAMES_REG_CONSTANTS_BASE,
++                  chunk->column_select, DW_REG_COLUMN_SELECT));
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++   }
+ }
+ 
+ static void
+ emit_dw_ramp(struct thames_emitter *emitter, const struct dw_chunk *chunk)
+ {
+    const unsigned preload = dw_warm_basis(chunk) - 2u;
++   const unsigned lag = dw_store_lag(chunk);
+    ASSERTED unsigned ramp_start;
+    unsigned loop;
+    unsigned i;
++   unsigned ramp_span;
+ 
+    EMIT(MVKU32(L1, preload, DW_REG_LOOP_COUNT));
+    thames_emit_keep_span_in_fetch_packet(emitter, 0u, 6u);
+@@ -186,9 +203,11 @@ emit_dw_ramp(struct thames_emitter *emitter, const struct dw_chunk *chunk)
+    dw_set_loop_branch(emitter, loop);
+    EMIT(HWALDBC_SE(L2));
+ 
+-   EMIT(MVKU32(L1, chunk->stores - DW_STORES_IN_FLIGHT - 1u, DW_REG_LOOP_COUNT));
++   EMIT(MVKU32(L1, chunk->stores - DW_STORES_IN_FLIGHT - 1u - lag, DW_REG_LOOP_COUNT));
+ 
+-   thames_emit_keep_span_in_fetch_packet(emitter, DW_WARMUP_WORDS + DW_RAMP_WORDS, DW_STEADY_WORDS);
++   ramp_span = DW_WARMUP_WORDS + DW_RAMP_WORDS + lag * 4u;
++
++   thames_emit_keep_span_in_fetch_packet(emitter, ramp_span, dw_steady_words(chunk));
+    ramp_start = thames_emit_position(emitter);
+ 
+    for (i = 0; i < DW_WARMUP_OPERATES; i++) {
+@@ -204,26 +223,70 @@ emit_dw_ramp(struct thames_emitter *emitter, const struct dw_chunk *chunk)
+       EMIT(HWAOPXFERB(S1, SA3ADV, PSA1ADV, 1u));
+       EMIT(HWALDBC_SE(L2, 0u));
+    }
++   for (i = 0; i < lag; i++) {
++      EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 1u));
++      EMIT(VPERM(C2, DW_REG_COLUMN_SELECT, DW_REG_RESULT, DW_REG_STORE_ROW, 1u));
++      EMIT(HWAOPXFERB(S1, SA3ADV, PSA1ADV, 1u));
++      EMIT(HWALDBC_SE(L2, 0u));
++   }
+ 
+-   assert((thames_emit_position(emitter) - ramp_start) == DW_WARMUP_WORDS + DW_RAMP_WORDS);
++   assert((thames_emit_position(emitter) - ramp_start) == ramp_span);
+ }
+ 
+ static void
+-emit_dw_steady(struct thames_emitter *emitter)
++emit_dw_steady(struct thames_emitter *emitter, const struct dw_chunk *chunk)
+ {
+    unsigned loop = thames_emit_position(emitter);
++   const unsigned steady_words = dw_steady_words(chunk);
+ 
+-   assert(thames_emit_span_fits_fetch_packet(emitter, 0u, DW_STEADY_WORDS));
++   assert(thames_emit_span_fits_fetch_packet(emitter, 0u, steady_words));
+ 
+-   EMIT(VST32B_SA(D2, DW_REG_RESULT, DW_REG_STORE_CURSOR, 1u));
+-   EMIT(ADDW_I_P(PRED(DW_REG_LOOP_COUNT), D1, DW_REG_LOOP_COUNT, (-1), DW_REG_LOOP_COUNT, 1u));
+-   EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 1u));
+-   EMIT(HWAOPXFERB(S1, SA3ADV, PSA1ADV, 1u));
+-   EMIT(HWALDBC_SE(L2, 1u));
+-   EMIT(B_P(PRED(DW_REG_LOOP_COUNT), B1, 0, 0u));
++   if (chunk->decimate) {
++      EMIT(VST32B_SA(D2, DW_REG_STORE_ROW, DW_REG_STORE_CURSOR, 1u));
++      EMIT(ADDW_I_P(PRED(DW_REG_LOOP_COUNT), D1, DW_REG_LOOP_COUNT, (-1), DW_REG_LOOP_COUNT, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 1u));
++      EMIT(VPERM(C2, DW_REG_COLUMN_SELECT, DW_REG_RESULT, DW_REG_STORE_ROW, 1u));
++      EMIT(HWAOPXFERB(S1, SA3ADV, PSA1ADV, 1u));
++      EMIT(HWALDBC_SE(L2, 1u));
++      EMIT(B_P(PRED(DW_REG_LOOP_COUNT), B1, 0, 0u));
++   } else {
++      EMIT(VST32B_SA(D2, DW_REG_RESULT, DW_REG_STORE_CURSOR, 1u));
++      EMIT(ADDW_I_P(PRED(DW_REG_LOOP_COUNT), D1, DW_REG_LOOP_COUNT, (-1), DW_REG_LOOP_COUNT, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 1u));
++      EMIT(HWAOPXFERB(S1, SA3ADV, PSA1ADV, 1u));
++      EMIT(HWALDBC_SE(L2, 1u));
++      EMIT(B_P(PRED(DW_REG_LOOP_COUNT), B1, 0, 0u));
++   }
+    dw_set_loop_branch(emitter, loop);
+ 
+-   assert((thames_emit_position(emitter) - loop) == DW_STEADY_WORDS);
++   assert((thames_emit_position(emitter) - loop) == steady_words);
++}
++
++static void
++emit_dw_drain_decimate(struct thames_emitter *emitter, const struct dw_chunk *chunk)
++{
++   const unsigned recv = DW_STORES_IN_FLIGHT - DW_DRAIN_CMAT;
++   const unsigned close_stores = DW_DRAIN_CLOSE_STORES + dw_store_lag(chunk);
++   unsigned i;
++
++   for (i = 0; i < DW_DRAIN_CMAT; i++) {
++      EMIT(HWAXFERB(L1, CMAT, 1u, 1u, 1u));
++      EMIT(VST32B_SA(D2, DW_REG_STORE_ROW, DW_REG_STORE_CURSOR, 1u));
++      EMIT(VPERM(C2, DW_REG_COLUMN_SELECT, DW_REG_RESULT, DW_REG_STORE_ROW, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 0u));
++   }
++   for (i = 0; i < recv; i++) {
++      EMIT(VST32B_SA(D2, DW_REG_STORE_ROW, DW_REG_STORE_CURSOR, 1u));
++      EMIT(VPERM(C2, DW_REG_COLUMN_SELECT, DW_REG_RESULT, DW_REG_STORE_ROW, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, DW_REG_RESULT, 0u));
++   }
++   for (i = 0; i < DW_DRAIN_CLOSE_STORES; i++) {
++      EMIT(VST32B_SA(D2, DW_REG_STORE_ROW, DW_REG_STORE_CURSOR, 1u));
++      EMIT(VPERM(C2, DW_REG_COLUMN_SELECT, DW_REG_RESULT, DW_REG_STORE_ROW, 0u));
++   }
++   for (i = DW_DRAIN_CLOSE_STORES; i < close_stores; i++)
++      EMIT(VST32B_SA(D2, DW_REG_STORE_ROW, DW_REG_STORE_CURSOR, 0u));
++   thames_emit_nop(emitter, 2u);
+ }
+ 
+ static void
+@@ -267,8 +330,11 @@ thames_dw_emit_body(struct thames_emitter *emitter, const struct dw_chunk *chunk
+ {
+    EMIT(UNPROT(0x1u));
+    emit_dw_ramp(emitter, chunk);
+-   emit_dw_steady(emitter);
+-   emit_dw_drain(emitter);
++   emit_dw_steady(emitter, chunk);
++   if (chunk->decimate)
++      emit_dw_drain_decimate(emitter, chunk);
++   else
++      emit_dw_drain(emitter);
+    EMIT(PROT());
+ }
+ 
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_priv.h b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+index 436c9c8..c2591d3 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+@@ -65,6 +65,13 @@ _Static_assert(sizeof(__HWA_CONFIG_REG_v1) == DW_CONFIG_SIZE, "");
+ #define DW_WARMUP_WORDS     (DW_WARMUP_OPERATES * 2u)
+ #define DW_RAMP_WORDS            (DW_RAMP_TRANSFERS * 2u + DW_RAMP_RECEIVES * 3u)
+ #define DW_STEADY_WORDS     7u
++#define DW_STEADY_WORDS_DECIMATE (DW_STEADY_WORDS + 1u)
++
++
++#define DW_DECIMATE_STORE_LAG 4u
++#define DW_REG_STORE_ROW     VB1
++#define DW_REG_COLUMN_SELECT VB13
++
+ #define DW_DRAIN_CMAT         4u
+ #define DW_DRAIN_STORE_RECV   12u
+ #define DW_DRAIN_CLOSE_STORES 4u
+@@ -76,9 +83,11 @@ struct dw_chunk {
+    unsigned tile_read;
+    unsigned tile_write;
+    unsigned tile_vectors;
++   unsigned column_select;
+ 
+    unsigned fill;
+    int activations_offset;
++   bool decimate;
+ 
+    unsigned taps;
+    unsigned window_height;
+@@ -103,6 +112,24 @@ struct dw_configs {
+    __SA_TEMPLATE_v1 tile_write_template;
+ };
+ 
++static inline unsigned
++dw_choose_row_phase(const struct thames_operation *operation)
++{
++   if (operation->conv.padding.top == 0u)
++      return 1u;
++
++   return 0u;
++}
++
++static inline unsigned
++dw_choose_column_phase(const struct thames_operation *operation)
++{
++   if (operation->conv.padding.left == 0u)
++      return 1u;
++
++   return 0u;
++}
++
+ static inline unsigned
+ dw_calc_channel_panel_size(const struct thames_operation *operation)
+ {
+@@ -167,4 +194,13 @@ void thames_dw_emit_wide(struct thames_emitter *emitter,
+                          const struct thames_tensor *input,
+                          const struct thames_tensor *output);
+ 
++static inline unsigned
++dw_store_lag(const struct dw_chunk *chunk)
++{
++   if (chunk->decimate)
++      return DW_DECIMATE_STORE_LAG;
++
++   return 0u;
++}
++
+ #endif /* THAMES_DW_PRIV_H */
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 80e8ae2..d6f6c19 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -642,7 +642,7 @@ lower_dw(struct thames_subgraph *subgraph,
+ 
+    assert(conv->window.height == 3u && conv->window.width == 3u);
+    assert(poperation->conv.stride_x == poperation->conv.stride_y);
+-   assert(conv->window.stride_width == 1u);
++   assert(conv->window.stride_width == 1u || conv->window.stride_width == 2u);
+    assert(pweights->dims[0] == 1u);
+    assert(input->shape.channels == operation.ofm.channels);
+    assert(poperation->conv.activation_min <= INT8_MIN);
+-- 
+2.55.0
+

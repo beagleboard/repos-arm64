@@ -1,0 +1,994 @@
+From f8e19f8f6d544861ed8e2f231667d6051a9ddc06 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 14/59] thames: Introduce execution of subgraphs
+
+Prepare the subgraph for execution by lowering, placing tensors and
+compiling the kernels, then setting up the payload in BOs for execution
+on the DSP and linking the actual addresses of the BOs in the params BO.
+
+The payload is submitted with the corresponding IOCTL and reads of the
+output tensors are held back by a fence until the job finishes executing
+on the DSP.
+
+The payload is dumped to disk for analysis and timing data is logged.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/thames_device.c |  89 ++-
+ src/gallium/drivers/thames/thames_device.h |  14 +
+ src/gallium/drivers/thames/thames_ml.c     | 637 ++++++++++++++++++++-
+ src/gallium/drivers/thames/thames_ml.h     |  32 ++
+ 4 files changed, 766 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index 72b2a50..9446975 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -12,6 +12,7 @@
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
++#include "util/os_misc.h"
+ #include "util/os_mman.h"
+ #include "util/u_debug.h"
+ #include "util/u_inlines.h"
+@@ -33,6 +34,8 @@ thames_destroy_screen(struct pipe_screen *pscreen)
+    struct thames_screen *screen = thames_screen(pscreen);
+    int fd = screen->fd;
+ 
++   util_vma_heap_finish(&screen->va_heap);
++   simple_mtx_destroy(&screen->va_lock);
+    ralloc_free(screen);
+    close(fd);
+ }
+@@ -221,6 +224,50 @@ thames_create_context(struct pipe_screen *pscreen, void *priv, unsigned flags)
+    return pctx;
+ }
+ 
++static uint64_t
++thames_va_alloc(struct thames_screen *screen, uint64_t size)
++{
++   uint64_t alignment;
++   uint64_t address;
++
++   if (!os_get_page_size(&alignment))
++      alignment = 4096;
++
++   simple_mtx_lock(&screen->va_lock);
++   address = util_vma_heap_alloc(&screen->va_heap, size, alignment);
++   simple_mtx_unlock(&screen->va_lock);
++
++   return address;
++}
++
++static void
++thames_va_free(struct thames_screen *screen, uint64_t address, uint64_t size)
++{
++   simple_mtx_lock(&screen->va_lock);
++   util_vma_heap_free(&screen->va_heap, address, size);
++   simple_mtx_unlock(&screen->va_lock);
++}
++
++static int
++thames_bo_bind(struct thames_screen *screen, uint32_t handle, uint32_t flags,
++               uint64_t dsp_va)
++{
++   struct drm_thames_bind_op op = {
++      .handle = handle,
++      .flags = flags,
++      .dsp_va = dsp_va,
++   };
++   struct drm_thames_bo_bind bo_bind = {
++      .ops = {
++         .stride = sizeof(op),
++         .count = 1,
++         .array = (uintptr_t)&op,
++      },
++   };
++
++   return drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_BIND, &bo_bind);
++}
++
+ static void
+ thames_bo_close(struct thames_screen *screen, uint32_t handle)
+ {
+@@ -254,6 +301,11 @@ thames_resource_create(struct pipe_screen *pscreen,
+ 
+    bo_create.size = templat->width0;
+ 
++   if (templat->flags & THAMES_RESOURCE_FLAG_EXECUTABLE)
++      bo_create.flags |= DRM_THAMES_BO_EXECUTABLE;
++   if (templat->flags & THAMES_RESOURCE_FLAG_READ_ONLY)
++      bo_create.flags |= DRM_THAMES_BO_READ_ONLY;
++
+    if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_CREATE, &bo_create) < 0) {
+       const char *error = strerror(errno);
+ 
+@@ -266,9 +318,32 @@ thames_resource_create(struct pipe_screen *pscreen,
+    rsc->handle = bo_create.handle;
+    rsc->bo_size = bo_create.size;
+ 
+-   DBG("allocated BO %u (%" PRIu64 " bytes)\n", rsc->handle, rsc->bo_size);
++   rsc->iova = thames_va_alloc(screen, rsc->bo_size);
++   if (!rsc->iova) {
++      mesa_loge("no DSP address range left for a %" PRIu64 "-byte BO",
++                rsc->bo_size);
++      goto close_bo;
++   }
++
++   if (thames_bo_bind(screen, rsc->handle, 0, rsc->iova) < 0) {
++      const char *error = strerror(errno);
++
++      mesa_loge("binding BO %u at 0x%" PRIx64 " failed: %s", rsc->handle,
++                rsc->iova, error);
++      goto free_va;
++   }
++
++   DBG("allocated BO %u (%" PRIu64 " bytes) at 0x%" PRIx64 "\n",
++       rsc->handle, rsc->bo_size, rsc->iova);
+ 
+    return &rsc->base;
++
++free_va:
++   thames_va_free(screen, rsc->iova, rsc->bo_size);
++close_bo:
++   thames_bo_close(screen, rsc->handle);
++   ralloc_free(rsc);
++   return NULL;
+ }
+ 
+ static void
+@@ -281,6 +356,11 @@ thames_resource_destroy(struct pipe_screen *pscreen,
+    if (rsc->map && os_munmap(rsc->map, rsc->bo_size) < 0)
+       mesa_loge("unmapping BO %u failed: %s", rsc->handle, strerror(errno));
+ 
++   if (thames_bo_bind(screen, rsc->handle, DRM_THAMES_BIND_OP_UNBIND, 0) < 0)
++      mesa_loge("unbinding BO %u failed: %s", rsc->handle, strerror(errno));
++   else
++      thames_va_free(screen, rsc->iova, rsc->bo_size);
++
+    thames_bo_close(screen, rsc->handle);
+ 
+    ralloc_free(rsc);
+@@ -342,6 +422,7 @@ static const struct thames_core_info thames_core_infos[] = {
+       .device_id = "thames-j722s",
+       .l2_size = 2u * 1024u * 1024u,
+       .l2_main_dsp_va = 0x7e000000u,
++      .clock_mhz = 1000u,
+    },
+ };
+ 
+@@ -420,6 +501,12 @@ thames_screen_create(int fd, const struct pipe_screen_config *config,
+       goto close_fd;
+    }
+ 
++   simple_mtx_init(&screen->va_lock, mtx_plain);
++   util_vma_heap_init(&screen->va_heap,
++                      screen->ml_device.caps.dsp_va_range.dsp_va,
++                      screen->ml_device.caps.dsp_va_range.size);
++   screen->va_heap.alloc_high = false;
++
+    pscreen = &screen->pscreen;
+    pscreen->get_screen_fd = thames_screen_get_fd;
+    pscreen->destroy = thames_destroy_screen;
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index 8e938a4..35ad6bb 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -11,6 +11,8 @@
+ #include "pipe/p_state.h"
+ #include "util/log.h"
+ #include "util/ralloc.h"
++#include "util/simple_mtx.h"
++#include "util/vma.h"
+ 
+ #include "drm-uapi/thames_accel.h"
+ 
+@@ -21,6 +23,9 @@ enum thames_dbg {
+ 
+ #define THAMES_VECTOR_SIZE 32u
+ 
++#define THAMES_RESOURCE_FLAG_EXECUTABLE (PIPE_RESOURCE_FLAG_DRV_PRIV << 0)
++#define THAMES_RESOURCE_FLAG_READ_ONLY  (PIPE_RESOURCE_FLAG_DRV_PRIV << 1)
++
+ extern int thames_debug;
+ 
+ #define DBG_ENABLED(flag) unlikely(thames_debug &(flag))
+@@ -40,6 +45,8 @@ struct thames_core_info {
+ 
+    unsigned l2_size;
+    uint64_t l2_main_dsp_va;
++
++   unsigned clock_mhz;
+ };
+ 
+ struct thames_ml_device {
+@@ -47,6 +54,8 @@ struct thames_ml_device {
+ 
+    struct drm_thames_caps caps;
+    const struct thames_core_info *core_info;
++
++   unsigned subgraph_count;
+ };
+ 
+ static inline struct thames_ml_device *
+@@ -60,6 +69,9 @@ struct thames_screen {
+    struct thames_ml_device ml_device;
+ 
+    int fd;
++
++   simple_mtx_t va_lock;
++   struct util_vma_heap va_heap;
+ };
+ 
+ static inline struct thames_screen *
+@@ -84,6 +96,8 @@ struct thames_resource {
+    uint32_t handle;
+    uint64_t bo_size;
+ 
++   uint64_t iova;
++
+    /* Mapped lazily on first CPU access and kept until the BO is destroyed. */
+    void *map;
+ };
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 1f89456..f001a2b 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -3,7 +3,22 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <assert.h>
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++
++#include <xf86drm.h>
++
++#include "util/os_time.h"
++#include "util/u_inlines.h"
++
++#include "codegen/thames_codegen.h"
++#include "thames_arena.h"
++#include "thames_device.h"
+ #include "thames_l2.h"
++#include "thames_lower.h"
+ #include "thames_ml.h"
+ 
+ struct thames_tensor *
+@@ -82,6 +97,46 @@ thames_tensor_is_host_edge(const struct thames_subgraph *subgraph,
+    return tensor->is_external_output || !produced;
+ }
+ 
++static unsigned
++thames_subgraph_get_status_size(const struct thames_subgraph *subgraph)
++{
++   const unsigned count = util_dynarray_num_elements(&subgraph->operations,
++                                                     struct thames_operation);
++   const unsigned operation_size = sizeof(struct thames_status_operation);
++
++   return sizeof(struct thames_status) + count * operation_size;
++}
++
++static unsigned
++thames_subgraph_get_table_size(void)
++{
++   return THAMES_TABLE_ENTRY(THAMES_TABLE_SLOTS);
++}
++
++bool
++thames_tensor_is_per_tensor(const struct pipe_tensor *tensor)
++{
++   return tensor->scales == NULL && tensor->zero_points == NULL;
++}
++
++bool
++thames_tensor_is_per_tensor_uint8(const struct pipe_tensor *tensor)
++{
++   const bool per_tensor = thames_tensor_is_per_tensor(tensor);
++   const bool is_uint8 = tensor->type_size == sizeof(uint8_t);
++
++   return per_tensor && !tensor->is_signed && is_uint8;
++}
++
++bool
++thames_tensor_is_per_tensor_int8(const struct pipe_tensor *tensor)
++{
++   const bool per_tensor = thames_tensor_is_per_tensor(tensor);
++   const bool is_int8 = tensor->type_size == sizeof(int8_t);
++
++   return per_tensor && tensor->is_signed && is_int8;
++}
++
+ bool
+ thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                               const struct pipe_ml_operation *operation)
+@@ -91,21 +146,396 @@ thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+    return false;
+ }
+ 
++static unsigned
++calc_resident_bytes(const struct thames_subgraph *subgraph)
++{
++   unsigned end = THAMES_L2_ARENA;
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor)
++      if (thames_address_range_is_in_l2(&tensor->address_range))
++         end = MAX2(end, thames_address_range_get_end(&tensor->address_range));
++
++   if (thames_address_range_is_in_l2(&subgraph->scratch))
++      end = MAX2(end, thames_address_range_get_end(&subgraph->scratch));
++
++   return end - THAMES_L2_ARENA;
++}
++
++static unsigned
++count_ddr_tensors(const struct thames_subgraph *subgraph)
++{
++   unsigned tensors = 0;
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor)
++      tensors += tensor->address_range.region == THAMES_REGION_IO;
++
++   return tensors;
++}
++
++static void
++dump_bytes(const char *name, const void *data, unsigned size)
++{
++   FILE *f = fopen(name, "wb");
++
++   if (!f) {
++      mesa_loge("opening %s to dump %u bytes failed", name, size);
++      return;
++   }
++
++   if (size && fwrite(data, size, 1, f) != 1)
++      mesa_loge("writing %u bytes to %s failed", size, name);
++
++   fclose(f);
++}
++
++static void
++dump_buffer(struct pipe_context *pcontext, const char *name,
++            struct pipe_resource *rsrc, unsigned offset, unsigned size)
++{
++   struct pipe_transfer *transfer;
++   const uint8_t *map;
++
++   map = pipe_buffer_map_range(pcontext, rsrc, offset, size, PIPE_MAP_READ,
++                               &transfer);
++   if (!map) {
++      mesa_loge("mapping %s to dump %u bytes failed", name, size);
++      return;
++   }
++
++   dump_bytes(name, map, size);
++
++   pipe_buffer_unmap(pcontext, transfer);
++}
++
++static void
++dump_compiled(struct thames_subgraph *subgraph)
++{
++   char name[64];
++
++   snprintf(name, sizeof(name), "thames-%03u-kernel.bin", subgraph->index);
++   dump_bytes(name, subgraph->kernel, subgraph->kernel_bytes);
++
++   snprintf(name, sizeof(name), "thames-%03u-constants.bin", subgraph->index);
++   dump_bytes(name, subgraph->constants_data, subgraph->constants_size);
++}
++
++static void
++dump_buffers(struct pipe_context *pcontext, struct thames_subgraph *subgraph)
++{
++   const unsigned table_size = thames_subgraph_get_table_size();
++   const unsigned status_size = thames_subgraph_get_status_size(subgraph);
++   char name[64];
++
++   snprintf(name, sizeof(name), "thames-%03u-params.bin", subgraph->index);
++   dump_buffer(pcontext, name, subgraph->params_rsrc, 0, table_size);
++
++   snprintf(name, sizeof(name), "thames-%03u-status.bin", subgraph->index);
++   dump_buffer(pcontext, name, subgraph->status_rsrc, 0, status_size);
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      if (!thames_tensor_is_host_edge(subgraph, tensor))
++         continue;
++
++      snprintf(name, sizeof(name), "thames-tensor-%03u.bin", tensor->index);
++      dump_buffer(pcontext, name, subgraph->io_rsrc, tensor->address_range.offset,
++                  tensor->address_range.size);
++   }
++}
++
+ struct pipe_ml_subgraph *
+ thames_ml_subgraph_create(struct pipe_ml_device *pdevice,
+                           const struct pipe_ml_operation *poperations,
+                           unsigned count)
+ {
+-   DBG("no operation is supported, refusing to compile %u of them\n", count);
++   struct thames_ml_device *device = thames_ml_device(pdevice);
++   struct thames_subgraph *subgraph;
++   unsigned tensor_count;
++   unsigned resident_bytes;
++   unsigned ddr_tensors;
++   unsigned table_size;
+ 
+-   return NULL;
++   subgraph = rzalloc(NULL, struct thames_subgraph);
++
++   subgraph->base.device = pdevice;
++   subgraph->index = device->subgraph_count;
++
++   util_dynarray_init(&subgraph->operations, subgraph);
++   util_dynarray_init(&subgraph->tensors, subgraph);
++   util_dynarray_init(&subgraph->in_handles, subgraph);
++   util_dynarray_init(&subgraph->out_handles, subgraph);
++
++   thames_lower_graph(subgraph, poperations, count);
++   thames_arena_place_tensors(subgraph);
++   thames_compile_graph(subgraph);
++
++   tensor_count =
++      util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor);
++   resident_bytes = calc_resident_bytes(subgraph);
++   ddr_tensors = count_ddr_tensors(subgraph);
++   table_size = thames_subgraph_get_table_size();
++
++   DBG("compiled %u operations over %u tensors into a %u-byte kernel, "
++       "%u bytes of L2 with %u tensors left in DDR, into "
++       "params %u, constants %u and io %u bytes\n",
++       count, tensor_count, subgraph->kernel_bytes, resident_bytes,
++       ddr_tensors, table_size, subgraph->constants_size,
++       subgraph->io_size);
++
++   if (DBG_ENABLED(THAMES_DBG_DUMP_BOS))
++      dump_compiled(subgraph);
++
++   device->subgraph_count++;
++
++   return &subgraph->base;
+ }
+ 
+ void
+ thames_ml_subgraph_destroy(struct pipe_ml_device *pdevice,
+                            struct pipe_ml_subgraph *psubgraph)
+ {
+-   UNREACHABLE("no subgraph can have been compiled");
++   struct thames_subgraph *subgraph = thames_subgraph(psubgraph);
++
++   if (subgraph->job_handle) {
++      struct drm_thames_job_destroy job_destroy = {
++         .handle = subgraph->job_handle,
++      };
++      int result = drmIoctl(subgraph->fd, DRM_IOCTL_THAMES_JOB_DESTROY,
++                            &job_destroy);
++
++      if (result < 0)
++         mesa_loge("destroying a subgraph's job failed: %s", strerror(errno));
++   }
++
++   if (subgraph->sync_handle)
++      drmSyncobjDestroy(subgraph->fd, subgraph->sync_handle);
++
++   pipe_resource_reference(&subgraph->kernel_rsrc, NULL);
++   pipe_resource_reference(&subgraph->params_rsrc, NULL);
++   pipe_resource_reference(&subgraph->constants_rsrc, NULL);
++   pipe_resource_reference(&subgraph->io_rsrc, NULL);
++   pipe_resource_reference(&subgraph->status_rsrc, NULL);
++
++   ralloc_free(subgraph);
++}
++
++static void
++thames_write_table(struct thames_subgraph *subgraph, uint8_t *table)
++{
++   const uint64_t io_address = thames_resource(subgraph->io_rsrc)->iova;
++   uint64_t address;
++
++   address = thames_resource(subgraph->constants_rsrc)->iova;
++   memcpy(table + THAMES_TABLE_CONSTANTS_SLOT, &address, sizeof(address));
++
++   memcpy(table + THAMES_TABLE_IO_SLOT, &io_address, sizeof(io_address));
++
++   address = thames_resource(subgraph->status_rsrc)->iova;
++   memcpy(table + THAMES_TABLE_STATUS_SLOT, &address, sizeof(address));
++}
++
++static struct pipe_resource *
++thames_create_buffer(struct pipe_screen *pscreen, unsigned size,
++                     unsigned flags)
++{
++   struct pipe_resource templat = {
++      .target = PIPE_BUFFER,
++      .format = PIPE_FORMAT_R8_UNORM,
++      .usage = PIPE_USAGE_DEFAULT,
++      .flags = flags,
++      .width0 = size,
++      .height0 = 1,
++      .depth0 = 1,
++      .array_size = 1,
++   };
++
++   return pscreen->resource_create(pscreen, &templat);
++}
++
++static struct drm_thames_obj_array
++thames_handle_array(struct util_dynarray *handles)
++{
++   struct drm_thames_obj_array array = {0};
++
++   array.stride = sizeof(uint32_t);
++   array.count = util_dynarray_num_elements(handles, uint32_t);
++   array.array = (uintptr_t)util_dynarray_begin(handles);
++
++   return array;
++}
++
++#define THAMES_KERNEL_TAIL_ROOM 1024u
++
++static bool
++thames_subgraph_prepare(struct pipe_context *pcontext,
++                        struct thames_subgraph *subgraph)
++{
++   struct pipe_screen *pscreen = pcontext->screen;
++   struct thames_screen *screen = thames_screen(pscreen);
++   struct drm_thames_job_create job_create = {0};
++   unsigned table_size;
++   unsigned status_size;
++   unsigned constants_flags;
++   unsigned io_flags = 0;
++   uint32_t handle;
++   uint8_t *table;
++   int result;
++
++   subgraph->fd = screen->fd;
++
++   if (drmSyncobjCreate(screen->fd, 0, &subgraph->sync_handle)) {
++      const char *error = strerror(errno);
++
++      mesa_loge("creating a sync object for a subgraph failed: %s", error);
++      return false;
++   }
++
++   subgraph->kernel_rsrc =
++      thames_create_buffer(pscreen,
++                           subgraph->kernel_bytes + THAMES_KERNEL_TAIL_ROOM,
++                           THAMES_RESOURCE_FLAG_EXECUTABLE);
++   if (!subgraph->kernel_rsrc) {
++      mesa_loge("no device memory for a subgraph's %u-byte kernel buffer",
++                subgraph->kernel_bytes);
++      goto fail;
++   }
++
++   pipe_buffer_write(pcontext, subgraph->kernel_rsrc, 0, subgraph->kernel_bytes,
++                     subgraph->kernel);
++
++   status_size = thames_subgraph_get_status_size(subgraph);
++   subgraph->status_rsrc = pipe_buffer_create(pscreen, 0, PIPE_USAGE_DEFAULT,
++                                              status_size);
++   if (!subgraph->status_rsrc) {
++      mesa_loge("no device memory for a subgraph's %u-byte status buffer",
++                status_size);
++      goto fail;
++   }
++
++   handle = thames_resource(subgraph->status_rsrc)->handle;
++   util_dynarray_append(&subgraph->out_handles, handle);
++
++   constants_flags = THAMES_RESOURCE_FLAG_READ_ONLY;
++
++   subgraph->constants_rsrc =
++      thames_create_buffer(pscreen, subgraph->constants_size,
++                           constants_flags);
++   if (!subgraph->constants_rsrc) {
++      mesa_loge("no device memory for a subgraph's %u-byte constants buffer",
++                subgraph->constants_size);
++      goto fail;
++   }
++
++   pipe_buffer_write(pcontext, subgraph->constants_rsrc, 0,
++                     subgraph->constants_size, subgraph->constants_data);
++
++   handle = thames_resource(subgraph->constants_rsrc)->handle;
++   util_dynarray_append(&subgraph->in_handles, handle);
++
++   subgraph->io_rsrc = thames_create_buffer(pscreen, subgraph->io_size,
++                                            io_flags);
++   if (!subgraph->io_rsrc) {
++      mesa_loge("no device memory for a subgraph's %u-byte io buffer",
++                subgraph->io_size);
++      goto fail;
++   }
++
++   handle = thames_resource(subgraph->io_rsrc)->handle;
++   util_dynarray_append(&subgraph->out_handles, handle);
++
++   table_size = thames_subgraph_get_table_size();
++   table = rzalloc_size(subgraph, table_size);
++   thames_write_table(subgraph, table);
++
++   subgraph->params_rsrc =
++      thames_create_buffer(pscreen, table_size,
++                           THAMES_RESOURCE_FLAG_READ_ONLY);
++   if (!subgraph->params_rsrc) {
++      mesa_loge("no device memory for a subgraph's %u-byte params buffer",
++                table_size);
++      goto fail;
++   }
++
++   pipe_buffer_write(pcontext, subgraph->params_rsrc, 0, table_size, table);
++   ralloc_free(table);
++
++   job_create.type = DRM_THAMES_JOB_DISPATCH;
++   job_create.program = thames_resource(subgraph->kernel_rsrc)->handle;
++   job_create.params = thames_resource(subgraph->params_rsrc)->handle;
++
++   result = drmIoctl(screen->fd, DRM_IOCTL_THAMES_JOB_CREATE, &job_create);
++
++   if (result < 0) {
++      mesa_loge("creating a job for a subgraph failed: %s", strerror(errno));
++      goto fail;
++   }
++
++   subgraph->job_handle = job_create.handle;
++
++   return true;
++
++fail:
++   pipe_resource_reference(&subgraph->kernel_rsrc, NULL);
++   pipe_resource_reference(&subgraph->params_rsrc, NULL);
++   pipe_resource_reference(&subgraph->constants_rsrc, NULL);
++   pipe_resource_reference(&subgraph->io_rsrc, NULL);
++   pipe_resource_reference(&subgraph->status_rsrc, NULL);
++
++   util_dynarray_clear(&subgraph->in_handles);
++   util_dynarray_clear(&subgraph->out_handles);
++
++   drmSyncobjDestroy(screen->fd, subgraph->sync_handle);
++   subgraph->sync_handle = 0;
++
++   return false;
++}
++
++static bool
++thames_reset_job(struct pipe_context *pcontext,
++                 struct thames_subgraph *subgraph)
++{
++   const unsigned status_size = thames_subgraph_get_status_size(subgraph);
++   struct pipe_transfer *transfer;
++   struct thames_status *status;
++
++   status = pipe_buffer_map(pcontext, subgraph->status_rsrc, PIPE_MAP_WRITE,
++                            &transfer);
++   if (!status) {
++      mesa_loge("preparing a subgraph's status for a new job failed");
++      return false;
++   }
++
++   memset(status, 0, status_size);
++   status->result = THAMES_RESULT_NOT_RUN;
++
++   pipe_buffer_unmap(pcontext, transfer);
++
++   return true;
++}
++
++static bool
++copy_inputs(struct thames_subgraph *subgraph, uint8_t *io,
++            unsigned inputs_count, unsigned input_idxs[], void *inputs[])
++{
++   for (unsigned i = 0; i < inputs_count; i++) {
++      struct thames_tensor *tensor = thames_find_tensor(subgraph,
++                                                        input_idxs[i]);
++
++      if (!tensor) {
++         mesa_loge("no tensor %u in this subgraph", input_idxs[i]);
++         return false;
++      }
++
++      if (!inputs[i]) {
++         mesa_loge("input tensor %u has no data", input_idxs[i]);
++         return false;
++      }
++
++      assert(thames_tensor_is_host_edge(subgraph, tensor));
++
++      memcpy(io + tensor->address_range.offset, inputs[i], tensor->address_range.size);
++   }
++
++   return true;
+ }
+ 
+ void
+@@ -114,7 +544,184 @@ thames_ml_subgraph_invoke(struct pipe_context *pcontext,
+                           unsigned inputs_count, unsigned input_idxs[],
+                           void *inputs[], bool is_signed[])
+ {
+-   UNREACHABLE("no subgraph can have been compiled");
++   struct thames_screen *screen = thames_screen(pcontext->screen);
++   struct thames_subgraph *subgraph = thames_subgraph(psubgraph);
++   struct drm_thames_job_submit submit = {0};
++   struct drm_thames_sync_op sync_op = {0};
++   struct pipe_transfer *transfer;
++   uint8_t *io;
++   bool copied;
++
++   if (!subgraph->params_rsrc && !thames_subgraph_prepare(pcontext, subgraph))
++      return;
++
++   subgraph->invoke_ns = os_time_get_nano();
++
++   io = pipe_buffer_map(pcontext, subgraph->io_rsrc, PIPE_MAP_WRITE,
++                        &transfer);
++   if (!io) {
++      mesa_loge("mapping a subgraph's io buffer for its inputs failed");
++      return;
++   }
++
++   copied = copy_inputs(subgraph, io, inputs_count, input_idxs, inputs);
++   pipe_buffer_unmap(pcontext, transfer);
++   if (!copied)
++      return;
++
++   if (!thames_reset_job(pcontext, subgraph))
++      return;
++
++   sync_op.flags = DRM_THAMES_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ;
++   sync_op.flags |= DRM_THAMES_SYNC_OP_SIGNAL;
++   sync_op.handle = subgraph->sync_handle;
++   sync_op.timeline_value = subgraph->sync_point + 1;
++
++   submit.jobs.stride = sizeof(uint32_t);
++   submit.jobs.count = 1;
++   submit.jobs.array = (uintptr_t)&subgraph->job_handle;
++   submit.read_handles = thames_handle_array(&subgraph->in_handles);
++   submit.write_handles = thames_handle_array(&subgraph->out_handles);
++   submit.syncs.stride = sizeof(sync_op);
++   submit.syncs.count = 1;
++   submit.syncs.array = (uintptr_t)&sync_op;
++
++   DBG("submitting job %u\n", subgraph->job_handle);
++
++   subgraph->submit_ns = os_time_get_nano();
++
++   if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_JOB_SUBMIT, &submit) < 0) {
++      mesa_loge("submitting a job to the NPU failed: %s", strerror(errno));
++      return;
++   }
++
++   subgraph->sync_point = sync_op.timeline_value;
++}
++
++static void
++thames_report_operations(struct thames_subgraph *subgraph,
++                         const struct thames_status *status)
++{
++   const unsigned count = util_dynarray_num_elements(&subgraph->operations,
++                                                     struct thames_operation);
++
++   for (unsigned i = 0; i < count; i++) {
++      const struct thames_operation *operation =
++         util_dynarray_element(&subgraph->operations, struct thames_operation,
++                               i);
++      const struct thames_tensor *output =
++         thames_find_tensor(subgraph, operation->output_idx);
++      const uint64_t finished = status->operations[i].end_tsc;
++      uint64_t started;
++      uint64_t total;
++
++      if (!finished)
++         break;
++
++      if (!output)
++         continue;
++
++      if (i == 0)
++         started = status->entry_tsc;
++      else
++         started = status->operations[i - 1].end_tsc;
++
++      total = finished - started;
++
++      DBG("op %u %ux%ux%u cycles %" PRIu64 "\n", i, output->shape.height,
++          output->shape.width, output->shape.channels, total);
++   }
++}
++
++static const struct thames_status *
++wait_for_job_and_map_status(struct pipe_context *pcontext,
++                            struct thames_subgraph *subgraph,
++                            struct pipe_transfer **transfer)
++{
++   const struct thames_status *status;
++   int ret;
++
++   if (subgraph->sync_point) {
++      ret = drmSyncobjTimelineWait(subgraph->fd, &subgraph->sync_handle,
++                                   &subgraph->sync_point, 1, INT64_MAX,
++                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++      if (ret < 0) {
++         const char *error = strerror(errno);
++
++         mesa_loge("waiting for job %u failed: %s", subgraph->job_handle,
++                   error);
++      }
++   }
++
++   status = pipe_buffer_map(pcontext, subgraph->status_rsrc, PIPE_MAP_READ,
++                            transfer);
++   if (!status)
++      mesa_loge("reading a subgraph's status back failed");
++
++   return status;
++}
++
++static void
++thames_report_status(struct pipe_context *pcontext,
++                     struct thames_subgraph *subgraph)
++{
++   const struct thames_status *status;
++   struct pipe_transfer *transfer;
++
++   status = wait_for_job_and_map_status(pcontext, subgraph, &transfer);
++   if (!status)
++      return;
++
++   if (subgraph->submit_ns) {
++      const int64_t completed_ns = os_time_get_nano();
++      const int64_t input_ns = subgraph->submit_ns - subgraph->invoke_ns;
++      const int64_t compute_ns = completed_ns - subgraph->submit_ns;
++      const int64_t input_us = input_ns / 1000;
++      const int64_t compute_us = compute_ns / 1000;
++
++      DBG("invoke: %" PRId64 " us copying inputs, %" PRId64 " us from submit "
++          "to completion\n",
++          input_us, compute_us);
++   }
++
++   if (status->result == THAMES_RESULT_NOT_RUN) {
++      mesa_loge("the NPU did not run this subgraph's kernel; its outputs hold "
++                "whatever they held before");
++   } else if (status->result) {
++      mesa_loge("this subgraph failed on the NPU with "
++                "status %u",
++                status->result);
++   } else {
++      const unsigned clock_mhz = thames_subgraph_get_core_info(subgraph)->clock_mhz;
++      const uint64_t cycles = status->exit_tsc - status->entry_tsc;
++      const uint64_t microseconds = cycles / clock_mhz;
++
++      DBG("kernel: %" PRIu64 " cycles (%" PRIu64 " us at %u MHz)\n", cycles,
++          microseconds, clock_mhz);
++
++      thames_report_operations(subgraph, status);
++   }
++
++   pipe_buffer_unmap(pcontext, transfer);
++}
++
++static void
++copy_outputs(struct thames_subgraph *subgraph, const uint8_t *io,
++             unsigned outputs_count, unsigned output_idxs[], void *outputs[])
++{
++   for (unsigned i = 0; i < outputs_count; i++) {
++      struct thames_tensor *tensor = thames_find_tensor(subgraph,
++                                                        output_idxs[i]);
++
++      if (!tensor) {
++         mesa_loge("no tensor %u in this subgraph", output_idxs[i]);
++         return;
++      }
++
++      assert(thames_tensor_is_host_edge(subgraph, tensor));
++
++      memcpy(outputs[i], io + tensor->address_range.offset, tensor->address_range.size);
++   }
+ }
+ 
+ void
+@@ -123,5 +730,25 @@ thames_ml_subgraph_read_outputs(struct pipe_context *pcontext,
+                                 unsigned outputs_count, unsigned output_idxs[],
+                                 void *outputs[], bool is_signed[])
+ {
+-   UNREACHABLE("no subgraph can have been compiled");
++   struct thames_subgraph *subgraph = thames_subgraph(psubgraph);
++   struct pipe_transfer *transfer;
++   const uint8_t *io;
++
++   if (!subgraph->params_rsrc)
++      return;
++
++   thames_report_status(pcontext, subgraph);
++
++   if (DBG_ENABLED(THAMES_DBG_DUMP_BOS))
++      dump_buffers(pcontext, subgraph);
++
++   io = pipe_buffer_map(pcontext, subgraph->io_rsrc, PIPE_MAP_READ,
++                        &transfer);
++   if (!io) {
++      mesa_loge("mapping a subgraph's io buffer for its outputs failed");
++      return;
++   }
++
++   copy_outputs(subgraph, io, outputs_count, output_idxs, outputs);
++   pipe_buffer_unmap(pcontext, transfer);
+ }
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index 9108247..4012c40 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -36,6 +36,7 @@ enum thames_table_slot {
+    THAMES_TABLE_CONSTANTS,
+    THAMES_TABLE_IO,
+    THAMES_TABLE_STATUS,
++   THAMES_TABLE_SLOTS,
+ };
+ 
+ #define THAMES_TABLE_ENTRY(index) ((index) * (uint32_t)sizeof(uint64_t))
+@@ -47,10 +48,15 @@ enum thames_table_slot {
+ struct thames_subgraph {
+    struct pipe_ml_subgraph base;
+ 
++   unsigned index;
++
+    struct util_dynarray operations;
+ 
+    struct util_dynarray tensors;
+ 
++   struct util_dynarray in_handles;
++   struct util_dynarray out_handles;
++
+    uint32_t *kernel;
+    unsigned kernel_bytes;
+ 
+@@ -59,8 +65,29 @@ struct thames_subgraph {
+    unsigned io_size;
+ 
+    struct thames_address_range scratch;
++
++   int64_t invoke_ns;
++   int64_t submit_ns;
++
++   int fd;
++   uint32_t job_handle;
++   uint32_t sync_handle;
++   uint64_t sync_point;
++
++   struct pipe_resource *kernel_rsrc;
++
++   struct pipe_resource *params_rsrc;
++   struct pipe_resource *constants_rsrc;
++   struct pipe_resource *io_rsrc;
++   struct pipe_resource *status_rsrc;
+ };
+ 
++static inline struct thames_subgraph *
++thames_subgraph(struct pipe_ml_subgraph *psubgraph)
++{
++   return (struct thames_subgraph *)psubgraph;
++}
++
+ static inline const struct thames_core_info *
+ thames_subgraph_get_core_info(const struct thames_subgraph *subgraph)
+ {
+@@ -81,6 +108,11 @@ unsigned thames_tensor_get_image_size(const struct thames_tensor *tensor);
+ bool thames_tensor_is_host_edge(const struct thames_subgraph *subgraph,
+                                 const struct thames_tensor *tensor);
+ 
++bool thames_tensor_is_per_tensor(const struct pipe_tensor *tensor);
++
++bool thames_tensor_is_per_tensor_uint8(const struct pipe_tensor *tensor);
++bool thames_tensor_is_per_tensor_int8(const struct pipe_tensor *tensor);
++
+ bool thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                                    const struct pipe_ml_operation *operation);
+ 
+-- 
+2.55.0
+

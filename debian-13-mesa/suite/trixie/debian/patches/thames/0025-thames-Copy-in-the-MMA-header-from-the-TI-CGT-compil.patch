@@ -1,0 +1,599 @@
+From 2f9697b6ece35c5d7d916dc503f35d1bc3af9019 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 25/59] thames: Copy in the MMA header from the TI CGT compiler
+
+We take the structs that define the on-silicon format of the MMA
+configuration block.
+
+It will be used by upcoming kernels.
+
+License is BSD-3 clause. We don't vendor the whole header in because
+some parts of it aren't valid for GCC or Clang.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/codegen/c7x_mma.h | 571 +++++++++++++++++++
+ 1 file changed, 571 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/c7x_mma.h
+
+diff --git a/src/gallium/drivers/thames/codegen/c7x_mma.h b/src/gallium/drivers/thames/codegen/c7x_mma.h
+new file mode 100644
+index 0000000..56cc805
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/c7x_mma.h
+@@ -0,0 +1,571 @@
++/*****************************************************************************/
++/*  C7X_MMA.H                                                                */
++/*                                                                           */
++/* Copyright (c) 2017 Texas Instruments Incorporated                         */
++/* http://www.ti.com/                                                        */
++/*                                                                           */
++/*  Redistribution and  use in source  and binary forms, with  or without    */
++/*  modification,  are permitted provided  that the  following conditions    */
++/*  are met:                                                                 */
++/*                                                                           */
++/*     Redistributions  of source  code must  retain the  above copyright    */
++/*     notice, this list of conditions and the following disclaimer.         */
++/*                                                                           */
++/*     Redistributions in binary form  must reproduce the above copyright    */
++/*     notice, this  list of conditions  and the following  disclaimer in    */
++/*     the  documentation  and/or   other  materials  provided  with  the    */
++/*     distribution.                                                         */
++/*                                                                           */
++/*     Neither the  name of Texas Instruments Incorporated  nor the names    */
++/*     of its  contributors may  be used to  endorse or  promote products    */
++/*     derived  from   this  software  without   specific  prior  written    */
++/*     permission.                                                           */
++/*                                                                           */
++/*  THIS SOFTWARE  IS PROVIDED BY THE COPYRIGHT  HOLDERS AND CONTRIBUTORS    */
++/*  "AS IS"  AND ANY  EXPRESS OR IMPLIED  WARRANTIES, INCLUDING,  BUT NOT    */
++/*  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR    */
++/*  A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT    */
++/*  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,    */
++/*  SPECIAL,  EXEMPLARY,  OR CONSEQUENTIAL  DAMAGES  (INCLUDING, BUT  NOT    */
++/*  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,    */
++/*  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY    */
++/*  THEORY OF  LIABILITY, WHETHER IN CONTRACT, STRICT  LIABILITY, OR TORT    */
++/*  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE    */
++/*  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.     */
++/*                                                                           */
++/*****************************************************************************/
++
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++/*
++ * Extracted from the C7000 code generation tools' c7x_mma.h (5.0.0.LTS) for the
++ * C7524 target.  The original opens with an #error that refuses inclusion
++ * outside c7x.h, so only what the driver builds an MMA configuration image from
++ * is reproduced: the little-endian __HWA_CONFIG_REG_v1 and the whole of the
++ * original's configuration enumeration block.  Every member of that block but
++ * one types a field of the struct; the exception is __MMA_X_CONFIG_SHIFT, whose
++ * values the X_SHIFT field takes without being declared as its type.  Its text
++ * is unchanged, comments included, so some of them point at material that
++ * stayed behind.
++ *
++ * What is not TI's: the SPDX line above, this notice, the include guard, and
++ * the MMA version macro the compiler would otherwise predefine.  What is
++ * dropped: the parent-header guard, the struct's big-endian arm, and everything
++ * outside the enumeration block and the struct.
++ */
++
++#ifndef C7X_MMA_H
++#define C7X_MMA_H
++
++#include <stdint.h>
++
++/* The MMA --silicon_version=7524 predefines. */
++#define __C7X_MMA_2_256__ 1
++
++/******************************************************************************/
++/* Configuration Enumerations                                                 */
++/******************************************************************************/
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for PARITYCTRL in HWA_CONFIG setup                       */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_NORMAL      = 0,
++    __MMA_PNCM_CK     = 1,
++    __MMA_PCM_NCK     = 2,
++    __MMA_PNCM_NCK    = 3,
++    __MMA_PARITYCTRL_LAST = 3 /* Don't use directly. */
++} __MMA_PARITYCTRL;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for A_TYPE in HWA_CONFIG setup                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_A_CONFIG_ATYPE_UINT8  = 0,
++    __MMA_A_CONFIG_ATYPE_UINT16 = 1,
++    /* reserved = 2, */
++    __MMA_A_CONFIG_ATYPE_UINT32 = 3,
++    __MMA_A_CONFIG_ATYPE_INT8   = 4,
++    __MMA_A_CONFIG_ATYPE_INT16  = 5,
++    /* reserved = 6, */
++    __MMA_A_CONFIG_ATYPE_INT32  = 7,
++    /* reserved = 8, */
++    /* reserved = 9, */
++    /* reserved = 10, */
++#if defined(__C7X_MMA_2_256F__)
++    __MMA_A_CONFIG_ATYPE_F32    = 11,
++#endif
++    /* reserved = 12, */
++    /* reserved = 13, */
++    /* reserved = 14, */
++    __MMA_A_CONFIG_ATYPE_LAST   = 15 /* Don't use directly. */
++} __MMA_A_CONFIG_ATYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for A_ALUTEN in HWA_CONFIG setup                         */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_A_CONFIG_NOLUT = 0,
++#if defined (__C7X_MMA_1__)
++    __MMA_A_CONFIG_LUT   = 1,
++#else
++    __MMA_A_CONFIG_LUT2  = 1,
++#endif
++    __MMA_A_LUTEN_LAST   = 1 /* Don't use directly. */
++} __MMA_A_LUTEN;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for ARF_CTRL in A_CONFIG in HWA_CONFIG setup             */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++  __MMA_A_CONFIG_ARF_DISABLE = 0,
++#if !defined(__C7X_MMA_1__)
++  __MMA_A_CONFIG_ARF_ENABLE  = 1,
++#endif /* !__C7X_MMA_1__ */
++  __MMA_A_CONFIG_ARF_CTRL_LAST = 1 /* Don't use directly. */
++} __MMA_A_CONFIG_ARF_CTRL;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for B_BTYPE in HWA_CONFIG setup                          */
++/* NOTE: C_CONFIG and B_CONFIG have different field needing different enums   */
++/* with the same name: "BTYPE"                                                */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_B_CONFIG_SIZE8  = 0,
++    __MMA_B_CONFIG_SIZE16 = 1,
++    /* reserved = 2, */
++    __MMA_B_CONFIG_SIZE32 = 3,
++    __MMA_B_CONFIG_LAST   = 3 /* Don't use directly. */
++} __MMA_B_BTYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for LDBOPT in HWA_CONFIG setup                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_LDBOPT_MMA1  = 0,
++#if !defined(__C7X_MMA_1__)
++    __MMA_LDBOPT_LDB5X = 1,
++    __MMA_LDBOPT_LDB2X = 2,
++    __MMA_LDBOPT_LDB3X = 3,
++#endif /* !__C7X_MMA_1__ */
++    __MMA_LDBOPT_LAST  = 3 /* Don't use directly. */
++} __MMA_LDBOPT;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for B_B4EXP in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_B_CONFIG_B4EXP_MMA1     = 0,
++#if !defined(__C7X_MMA_1__)
++    __MMA_B_CONFIG_B4EXP_UNSIGNED = 1,
++    __MMA_B_CONFIG_B4EXP_SIGNED   = 2,
++#endif /* !__C7X_MMA_1__ */
++    /* reserved = 3, */
++    __MMA_B4EXP_LAST              = 3 /* Don't use directly. */
++} __MMA_B4EXP;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for B_ORDER in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_B_CONFIG_ROW = 0,
++    __MMA_B_CONFIG_COL = 1,
++    __MMA_B_CONFIG_ORDER_TRANSPOSE_CONTROL_LAST = 1 /* Don't use directly. */
++} __MMA_B_CONFIG_ORDER_TRANSPOSE_CONTROL;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for B_FLOAT in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_B_CONFIG_FLOAT_DISABLE = 0,
++#if defined(__C7X_MMA_2_256F__)
++    __MMA_B_CONFIG_FLOAT_ENABLE  = 1,
++#endif /* __C7X_MMA_2_256F__ */
++    __MMA_B_CONFIG_FLOAT_LAST    = 1 /* Don't use directly. */
++} __MMA_B_CONFIG_FLOAT;
++
++/*----------------------------------------------------------------------------*/
++/* C CONFIG enumerations                                                      */
++/*----------------------------------------------------------------------------*/
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_ATYPE in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_ATYPE_UA = 0, /* Vector elements are unsigned              */
++    __MMA_C_CONFIG_ATYPE_SA = 1, /* Vector elements are signed                */
++    __MMA_C_CONFIG_ATYPE_LAST = 1 /* Don't use directly. */
++} __MMA_C_CONFIG_ATYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_BTYPE in HWA_CONFIG setup                          */
++/* NOTE: C_CONFIG and B_CONFIG have different field needing different enums   */
++/* with the same name: "BTYPE"                                                */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_BTYPE_UINT8  = 0,
++    __MMA_C_CONFIG_BTYPE_UINT16 = 1,
++    /* reserved = 2, */
++    __MMA_C_CONFIG_BTYPE_UINT32 = 3,
++    __MMA_C_CONFIG_BTYPE_INT8   = 4,
++    __MMA_C_CONFIG_BTYPE_INT16  = 5,
++    /* reserved = 6, */
++    __MMA_C_CONFIG_BTYPE_INT32  = 7,
++    /* reserved = 8, */
++    /* reserved = 9, */
++    /* reserved = 10, */
++#if defined(__C7X_MMA_2_256F__)
++    __MMA_C_CONFIG_BTYPE_F32    = 11,
++#endif
++    /* reserved = 12, */
++    /* reserved = 13, */
++    /* reserved = 14, */
++    __MMA_C_CONFIG_BTYPE_LAST   = 15 /* Don't use directly. */
++} __MMA_C_CONFIG_BTYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_OPERATION0 and C_OPERATION1 in HWA_CONFIG setup    */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_MUL          = 0,
++    __MMA_C_CONFIG_MULNEGATE    = 1,
++    __MMA_C_CONFIG_MULMINUS     = 2,
++    __MMA_C_CONFIG_MULPLUS      = 3,
++    __MMA_C_CONFIG_OPERATION_LAST = 3 /* Don't use directly. */
++} __MMA_C_CONFIG_OPERATION;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_LOP0 and C_LOP1 in HWA_CONFIG setup.               */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_LOP_C        = 0,
++#if !defined(__C7X_MMA_1__)
++    __MMA_C_CONFIG_LOP_BIAS     = 1,
++#endif /* !__C7X_MMA_1__ */
++    __MMA_C_CONFIG_LOP_LAST     = 1 /* Don't use directly. */
++} __MMA_C_CONFIG_LOP;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_BIASORDER in the HWA_CONFIG setup                  */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_BIAS_ORDER_COLUMN = 0,
++#if !defined(__C7X_MMA_1__)
++    __MMA_C_CONFIG_BIAS_ORDER_ROW    = 1,
++#endif /* !__C7X_MMA_1__ */
++    __MMA_C_CONFIG_BIASORDER_LAST    = 1 /* Don't use directly. */
++} __MMA_C_CONFIG_BIASORDER;
++
++typedef enum __attribute__((__packed__))
++{                                    /* Input data  | Shifted left?       */
++                                     /* extended?                         */
++    __MMA_C_CONFIG_HWLDDST_X4_0 = 0, /*  4 times      not shifted         */
++    __MMA_C_CONFIG_HWLDDST_X4_1 = 1, /*  4 times      1x orig bit width   */
++    __MMA_C_CONFIG_HWLDDST_X4_2 = 2, /*  4 times      2x orig bit width   */
++    __MMA_C_CONFIG_HWLDDST_X4_3 = 3, /*  4 times      3x orig bit width   */
++    /* reserved = 4, */
++    /* reserved = 5, */
++    /* reserved = 6, */
++    __MMA_C_CONFIG_HWLDDST_X1   = 7, /*  No           not shifted         */
++    __MMA_C_CONFIG_HWLDDST_LAST = 7  /* Don't use directly. */
++} __MMA_C_CONFIG_HWLDDST;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_HWLDTYPE in HWA_CONFIG setup                       */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_HWLDTYPE_UINT8  = 0,
++    __MMA_C_CONFIG_HWLDTYPE_UINT16 = 1,
++    /* reserved = 2, */
++    __MMA_C_CONFIG_HWLDTYPE_UINT32 = 3,
++    /* reserved = 4, */
++    /* reserved = 5, */
++    /* reserved = 6, */
++    /* reserved = 7, */
++    __MMA_C_CONFIG_HWLDTYPE_INT8   = 8,
++    __MMA_C_CONFIG_HWLDTYPE_INT16  = 9,
++    /* reserved = 10, */
++    __MMA_C_CONFIG_HWLDTYPE_INT32  = 11,
++    /* reserved = 12, */
++    /* reserved = 13, */
++    /* reserved = 14, */
++    /* reserved = 15, */
++    __MMA_C_CONFIG_HWLDTYPE_LAST   = 15 /* Don't use directly. */
++} __MMA_C_CONFIG_HWLDTYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for C_OPSTART in HWA_CONFIG setup                        */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_C_CONFIG_OPSTART_OPERATION0 = 0,
++    __MMA_C_CONFIG_OPSTART_OPERATION1 = 1,
++    __MMA_C_CONFIG_OPSTART_LAST       = 1 /* Don't use directly. */
++} __MMA_C_CONFIG_OPSTART;
++
++
++/*----------------------------------------------------------------------------*/
++/* X CONFIG enumerations                                                      */
++/*----------------------------------------------------------------------------*/
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_CONFIG RANGE in HWA_CONFIG setup                   */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_RANGE_DISABLE_NOINIT = 0,
++#if !defined(__C7X_MMA_1__)
++    __MMA_X_CONFIG_RANGE_DISABLE_INIT   = 1,
++    __MMA_X_CONFIG_RANGE_ENABLE_NOINIT  = 2,
++    __MMA_X_CONFIG_RANGE_ENABLE_INIT    = 3,
++#endif /* !__C7X_MMA_1__ */
++    __MMA_X_CONFIG_RANGE_LAST           = 3 /* Don't use directly. */
++} __MMA_X_CONFIG_RANGE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_CONFIG VPACKN in HWA_CONFIG setup                  */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_VPACKN_DISABLE = 0, /* 4-bit packing is disabled (MMA 1.0  */
++                                       /* behavior)                           */
++#if !defined(__C7X_MMA_1__)
++    __MMA_X_CONFIG_VPACKN_ENABLE  = 1, /* Bits[3:0] of each 8-bit SIMD lane   */
++                                       /* are packed into bits [255:0] of the */
++                                       /* result after shifting, rounding,    */
++                                       /* and non-linearity.                  */
++#endif /* !__C7X_MMA_1__ */
++    __MMA_C_CONFIG_VPACKN_LAST    = 1  /* Do not use directly. */
++} __MMA_X_CONFIG_VPACKN;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_SHIFT in HWA_CONFIG setup when X_SCALE_SHIFT_CTRL  */
++/* is __MMA_X_CONFIG_SCALE_SHIFT_CTRL_ENABLE.                                 */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_SHIFT_ROW_UNSIGNED = 0x40, /* Per row shift, unsigned scale*/
++#if !defined(__C7X_MMA_1__)
++    __MMA_X_CONFIG_SHIFT_ROW_SIGNED   = 0x41, /* Per row shift, signed sale   */
++    __MMA_X_CONFIG_SHIFT_COL_UNSIGNED = 0x42, /* Per col shift, unsigned scale*/
++    __MMA_X_CONFIG_SHIFT_COL_SIGNED   = 0x43, /* Per col shift, signed scale  */
++#endif /* !__C7X_MMA_1__ */
++    __MMA_X_CONFIG_SHIFT_LAST         = 0x7F  /* Do not use directly. */
++} __MMA_X_CONFIG_SHIFT;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_SCALE_SHIFT_CTRL in HWA_CONFIG setup. When set to  */
++/* __MMA_X_CONFIG_SCALE_SHIFT_CTRL_DISABLE, X_SHIFT takes an integral value.  */
++/* When set to __MMA_X_CONFIG_SCALE_SHIFT_CTRL_ENABLE, X_SHIFT takes an       */
++/* enumeration value from __MMA_X_CONFIG_SHIFT.                               */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_SCALE_SHIFT_CTRL_DISABLE = 0, /* No per row/col shift/scale*/
++#if !defined(__C7X_MMA_1__)
++    __MMA_X_CONFIG_SCALE_SHIFT_CTRL_ENABLE  = 1, /* Enable scale from         */
++                                                 /* HWA_SCALE and HWA_SHIFT   */
++#endif /* !__C7X_MMA_1__ */
++    __MMA_X_CONFIG_SCALE_SHIFT_CTRL_LAST    = 1  /* Do not use directly. */
++} __MMA_X_CONFIG_SCALE_SHIFT_CTRL;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_XTYPE in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_XTYPE_UINT8   = 0,
++    __MMA_X_CONFIG_XTYPE_UINT16  = 1,
++    /* reserved = 2, */
++    __MMA_X_CONFIG_XTYPE_UINT32  = 3,
++#if defined(__C7X_MMA_2_256F__)
++    __MMA_X_CONFIG_XTYPE_F32     = 3,
++#endif
++    __MMA_X_CONFIG_XTYPE_UINT64  = 4,
++    __MMA_X_CONFIG_XTYPE_UINT128 = 5,
++    /* reserved = 6, */
++    /* reserved = 7, */
++    __MMA_X_CONFIG_XTYPE_INT8    = 8,
++    __MMA_X_CONFIG_XTYPE_INT16   = 9,
++    /* reserved = 10, */
++    __MMA_X_CONFIG_XTYPE_INT32   = 11,
++    __MMA_X_CONFIG_XTYPE_INT64   = 12,
++    __MMA_X_CONFIG_XTYPE_INT128  = 13,
++    /* reserved = 14, */
++    /* reserved = 15, */
++    __MMA_X_CONFIG_XTYPE_LAST    = 15 /* Don't use directly. */
++} __MMA_X_CONFIG_XTYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Use the following for X_CTYPE in HWA_CONFIG setup                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__))
++{
++    __MMA_X_CONFIG_CTYPE_UINT32  = 0,
++    __MMA_X_CONFIG_CTYPE_UINT64  = 1,
++    /* reserved = 2, */
++    __MMA_X_CONFIG_CTYPE_UINT128 = 3,
++#if defined(__C7X_MMA_2_256F__)
++    __MMA_X_CONFIG_CTYPE_F32     = 3,
++#endif
++    __MMA_X_CONFIG_CTYPE_INT32   = 4,
++    __MMA_X_CONFIG_CTYPE_INT64   = 5,
++    /* reserved = 6, */
++    __MMA_X_CONFIG_CTYPE_INT128  = 7,
++    __MMA_X_CONFIG_CTYPE_LAST    = 7 /* Don't use directly. */
++} __MMA_X_CONFIG_CTYPE;
++
++/******************************************************************************/
++/* Configuration Layouts                                                      */
++/******************************************************************************/
++
++/*----------------------------------------------------------------------------*/
++/* __HWA_CONFIG_REG_v1 struct for use with C7100 and C7120 MMA initialization */
++/* with the __HWAOPEN intrinsic (see usage example above).                    */
++/*                                                                            */
++/* Note: A best practice is to first use the __gen_HWA_CONFIG_REG_v1() to     */
++/* initialize an instance of this structure. This is because the reserved/    */
++/* "RSVD" fields may be renamed in future compiler versions for future        */
++/* features to avoid the proliferation of different configuration structures. */
++/* So code using the name of a reserved field (or using "ordered struct       */
++/* instantiation") may need changes to compile with future compiler versions. */
++/*                                                                            */
++/*----------------------------------------------------------------------------*/
++#if defined(__C7X_MMA_1__) || defined(__C7X_MMA_2__) || defined(__C7X_MMA_2_256__) || defined(__C7X_MMA_2_256F__)
++typedef struct __attribute__((__packed__)) __HWA_CONFIG_REG_v1
++{
++    __MMA_A_CONFIG_ATYPE A_ATYPE:4; /* A vector element type                  */
++    uint64_t A_RSVD1:4;       /* Reserved                                     */
++    __MMA_A_LUTEN A_ALUTEN:1; /* A vector element lookup table                */
++    uint64_t A_RSVD2:7;       /* Reserved                                     */
++    __MMA_A_CONFIG_ARF_CTRL A_ARF_CTRL:1; /* A opnd register file wrt enable  */
++    uint64_t A_ARF_BASE:6;   /* Base value of circular buffer in the A operand
++                                register file when ARF_CTRL is ARF_ENABLE     */
++    uint64_t A_RSVD3:1;      /* Reserved                                      */
++    uint64_t A_ARF_SIZE:7;   /* ARF array size for read and write operations  */
++    uint64_t A_RSVD4:1;      /* Reserved                                      */
++
++    uint64_t B_BSWPER:32;    /* B banks switch period                         */
++    uint64_t B_BRSTPER:8;    /* B offset reset period                         */
++    __MMA_B_BTYPE B_BTYPE:2; /* B matrix element type                         */
++    __MMA_LDBOPT B_LDBOPT:2; /* Control for enhanced B operand row loading    */
++    __MMA_B4EXP B_B4EXP:2;   /* B operand expansion control to conv 4-bit ops
++                                to 8-bit ops                                  */
++    uint64_t B_RSVD1:2;      /* Reserved                                      */
++    __MMA_B_CONFIG_ORDER_TRANSPOSE_CONTROL B_ORDER:1; /* Transpose control    */
++    uint64_t B_RSVD2:7;      /* Reserved                                      */
++    uint64_t B_BSTART:1;     /* Initial B bank selection for writing B matrix
++                                data                                          */
++    uint64_t B_BCNT1_ENABLE:1;/* Enable bit for option B row write row cntr for
++                                 B bank 1.                                    */
++    uint64_t B_RSVD3:6;      /* Reserved                                      */
++    uint64_t B_BOFFSET:8;    /* Global row or column offset                   */
++    __MMA_B_CONFIG_FLOAT B_FLOAT:1;/* B matrix element type is floating point */
++    uint64_t B_RSVD4:23;     /* Reserved                                      */
++
++    __MMA_C_CONFIG_ATYPE C_ATYPE:1; /* unsigned or signed                     */
++    uint64_t C_ARF_BASE:6;   /* ARF read pointer base value when ARG_C7 is
++                                cleared                                       */
++    uint64_t C_ARF_C7:1;     /* ARF read addresses are supplied by the host C7
++                                processor as an argument to the HWAOP or
++                                HWAOPXFER instructions.                       */
++    __MMA_C_CONFIG_BTYPE C_BTYPE:4; /* B matrix element type and bias table
++                                       element size. Must be consistent with
++                                       the B FSM setting.                     */
++    uint64_t C_RSVD2:4;      /* Reserved                                      */
++    __MMA_C_CONFIG_OPERATION C_OPERATION0:2;
++    __MMA_C_CONFIG_LOP C_LOP0:1; /* Left operand selection for C_OPERATION0   */
++    uint64_t C_RSVD3:5;      /* Reserved                                      */
++    __MMA_C_CONFIG_OPERATION C_OPERATION1:2;
++    __MMA_C_CONFIG_LOP C_LOP1:1; /* Left operand selection for C_OPERATION1   */
++    __MMA_C_CONFIG_BIASORDER C_BIASORDER:1; /* Transpose bias matrix          */
++    uint64_t C_RSVD4:4;      /* Reserved                                      */
++    __MMA_C_CONFIG_HWLDDST C_HWLDDST:3;
++    uint64_t C_RSVD5:5;      /* Reserved                                      */
++    __MMA_C_CONFIG_HWLDTYPE C_HWLDTYPE:4; /* C matrix element type from a
++                                             HWALD* instruction               */
++    uint64_t C_RSVD6:4;      /* Reserved                                      */
++    __MMA_C_CONFIG_OPSTART C_OPSTART:1; /* Initial C operand selection        */
++    uint64_t C_BSTART:1;     /* Initial B bank selection for reading B matrix
++                                data for the matrix computations              */
++    uint64_t C_CRSTART:1;    /* Initial C bank selection for reading operands */
++    uint64_t C_CWSTART:1;    /* Initial C bank selection for writing
++                                computation results                           */
++    uint64_t C_CLSTART:1;    /* Initial C bank selection for writing operands
++                                from HWALD*                                   */
++    uint64_t C_RSVD7:3;      /* Reserved                                      */
++    uint64_t C_CROFFSET:6;   /* C row read offset                             */
++    uint64_t C_RSVD8:2;      /* Reserved                                      */
++    uint64_t C_CWOFFSET:6;   /* C row write offset for computations           */
++    uint64_t C_RSVD9:2;      /* Reserved                                      */
++    uint64_t C_CLOFFSET:7;   /* C row write offset for HWALD* instructions    */
++    uint64_t C_RSVD10:1;     /* Reserved                                      */
++    uint64_t C_CLSWPER:8;    /* C bank switch period for HWALD* instruction
++                                writes                                        */
++    uint64_t C_CLRSTPER:8;   /* C write row offset reset period for HWALD*    */
++    uint64_t C_OP1PER:32;    /* Operation 1 period                            */
++
++    uint64_t C_OP0PER:32;    /* Operation 0 period                            */
++    uint64_t C_BSWPER:32;    /* B bank switch period                          */
++    uint64_t C_CRSWPER:32;   /* C bank switch period for read instructions    */
++    uint64_t C_CWSWPER:32;   /* C bank switch period for computation writes   */
++
++    uint64_t C_CRRSTPER:8;   /* C read row offset reset period                */
++    uint64_t C_CWRSTPER:8;   /* C write row offset reset period for
++                                computations                                  */
++
++    uint64_t X_ReLU:1;       /* Enable Rectified Linear Units non-linearity
++                                after optional saturation                     */
++    uint64_t X_PSAT:1;       /* Enable paramterized saturation function       */
++    uint64_t X_SAT_MIN_5_0:6; /* Bits 0-5 of PSAT SAT_MIN                     */
++    uint64_t X_SAT:1;         /* Enable saturation in the transfer buffer
++                                 element type after optional rounding         */
++    uint64_t X_SAT_MIN_12_6:7; /* Bits 6-12 of PSAT SAT_MIN                   */
++    uint64_t X_RE:1;         /* Enable routing via 1/2 LSB addition after
++                                shifting                                      */
++    uint64_t X_SAT_MIN_15_13:3; /* Bits 13-15 of PSAT SAT_MIN                 */
++    __MMA_X_CONFIG_RANGE X_RANGE:2; /* Min/Max range accumulation control on
++                                       C matrix reads by X FSM                */
++    __MMA_X_CONFIG_SCALE_SHIFT_CTRL X_SCALE_SHIFT_CTRL:1; /* Shift mode       */
++    uint64_t X_RSVD3:1;      /* Reserved                                      */
++    uint64_t X_SHIFT:7;      /* Right shift amount, signed or unsigned
++                                depending on CTYPE field. Accepts
++                                __MMA_X_CONFIG_SHIFT values when
++                                X_SCALE_SHIFT_CTRL is enabled.                */
++    __MMA_X_CONFIG_VPACKN X_VPACKN:1; /* 4-bit packing control                */
++    __MMA_X_CONFIG_XTYPE X_XTYPE:4; /* Transfer buffer element type. Not all
++                                       combinations of CTYPE and XTYPE are
++                                       supported                              */
++    uint64_t X_SAT_MAX_3_0:4; /* Bits 0-3 of PSAT SAT_MAX                     */
++    __MMA_X_CONFIG_CTYPE X_CTYPE:3; /* C matrix element type. This must be
++                                       consistent with the B FSM setting      */
++    uint64_t X_SAT_MAX_8_4:5; /* Bits 4-8 of PSAT SAT_MAX                     */
++
++    uint64_t X_CSWPER:32;    /* C read bank switch period                     */
++    uint64_t X_CRRSTPER:8;   /* C read row offset reset period                */
++    uint64_t X_COFFSET:8;    /* C matrix row read address offset              */
++    uint64_t X_CSTART:1;     /* Initial C bank selection. Must be 0 with MMA1.*/
++    uint64_t X_SAT_MAX_15_9:7; /* Bits 9-15 of PSAT SAT_MAX                   */
++
++    uint64_t RSVD:6;         /* Reserved                                      */
++    __MMA_PARITYCTRL PARITYCTRL:2; /* Parity control                          */
++} __HWA_CONFIG_REG_v1;
++#else
++#error "Unknown MMA version"
++#endif
++
++#endif /* C7X_MMA_H */
+-- 
+2.55.0
+

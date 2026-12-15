@@ -9,7 +9,7 @@ Build-Depends:
  bindgen (>= 0.71~) [@RUSTICL_ARCHS@],
  bison,
  cbindgen (>= 0.25) [@RUSTICL_ARCHS@],
- directx-headers-dev (>= 1.618.2) [linux-amd64 linux-arm64],
+ directx-headers-dev (>= 1.619.1) [linux-amd64 linux-arm64],
  flatbuffers-compiler [linux-arm64],
  flex,
  glslang-tools [@LLVM_ARCHS@],
@@ -18,7 +18,7 @@ Build-Depends:
  libclc-@LLVM_VERSION@ [@LLVM_ARCHS@],
  libclc-@LLVM_VERSION@-dev [@LLVM_ARCHS@],
  libdisplay-info-dev [@LLVM_ARCHS@],
- libdrm-dev (>= 2.4.125-1),
+ libdrm-dev (>= 2.4.134-3~),
  libelf-dev [@LLVM_ARCHS@],
  libexpat1-dev,
  libflatbuffers-dev [linux-arm64],
@@ -63,6 +63,7 @@ Build-Depends:
  rustfmt [@RUSTICL_ARCHS@],
  spirv-tools-dev (>= 2025.1~rc1) [@LLVM_ARCHS@],
  valgrind [@VALGRIND_ARCHS@],
+ venus-protocol-dev [@LLVM_ARCHS@],
  wayland-protocols (>= 1.41),
  x11proto-dev,
  zlib1g-dev
@@ -243,6 +244,30 @@ Description: Mesa TensorFlow Lite external delegate
  TensorFlow Lite delegate which can make use of NPUs to accelerate ML
  inference. It is implemented in the form of a external delegate, a shared
  library which the TensorFlow Lite runtime can load at startup.
+
+Package: mesa-va-drivers
+Section: oldlibs
+Architecture: linux-any
+Pre-Depends: ${misc:Pre-Depends}
+Depends: mesa-libgallium (>= ${binary:Version}), ${misc:Depends}
+Multi-Arch: same
+Description: Mesa VA-API graphics drivers - transitional package
+ This transitional package ensures that older versions of mesa-va-drivers
+ are replaced by mesa-libgallium during upgrades.
+ .
+ This is a transitional dummy package, it can be safely removed.
+
+Package: mesa-vdpau-drivers
+Section: oldlibs
+Architecture: linux-any
+Pre-Depends: ${misc:Pre-Depends}
+Depends: mesa-libgallium (>= ${binary:Version}), ${misc:Depends}
+Multi-Arch: same
+Description: Mesa VDPAU graphics drivers - transitional package
+ This transitional package ensures that older versions of mesa-vdpau-drivers
+ are replaced by mesa-libgallium during upgrades.
+ .
+ This is a transitional dummy package, it can be safely removed.
 
 Package: mesa-vulkan-drivers
 Section: libs

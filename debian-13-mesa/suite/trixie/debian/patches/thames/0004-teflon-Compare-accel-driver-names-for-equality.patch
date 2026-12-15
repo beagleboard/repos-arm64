@@ -1,0 +1,33 @@
+From 16abf9691315179e4afceb9cd5f4719ab175b400 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:44 +0200
+Subject: [PATCH 04/59] teflon: Compare accel driver names for equality
+
+The arguments to strstr() were the wrong way around, so the driver name
+was being looked for inside the literal instead of the other way around.
+Any driver whose name happens to be a substring of "rocket", "ethosu" or
+"qaic" would have been picked up as well.
+
+Generated-by: LLM
+---
+ src/gallium/frontends/teflon/tfl_device.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/frontends/teflon/tfl_device.c b/src/gallium/frontends/teflon/tfl_device.c
+index 705d4b6..a41747d 100644
+--- a/src/gallium/frontends/teflon/tfl_device.c
++++ b/src/gallium/frontends/teflon/tfl_device.c
+@@ -1649,8 +1649,8 @@ find_accel_device()
+    pipe_loader_accel_probe(devs, n);
+ 
+    for (int i = 0; i < n; i++) {
+-      if (strstr("rocket", devs[i]->driver_name) ||
+-          strstr("ethosu", devs[i]->driver_name))
++      if (!strcmp(devs[i]->driver_name, "rocket") ||
++          !strcmp(devs[i]->driver_name, "ethosu"))
+          device = devs[i];
+       else
+          pipe_loader_release(&devs[i], 1);
+-- 
+2.55.0
+

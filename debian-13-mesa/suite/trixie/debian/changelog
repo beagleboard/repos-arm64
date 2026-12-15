@@ -1,8 +1,213 @@
-mesa (26.0.8-1bbbio0~trixie+20260601) trixie; urgency=low
+mesa (26.3.2-2bbbio0~trixie+20261215) trixie; urgency=low
 
-  * Rebuild mesa_26.0.8-1 for repos.rcn-ee.com
+  * Rebuild mesa_26.3.2-2 for repos.rcn-ee.com
 
- -- Robert Nelson <robertcnelson@gmail.com>  Mon, 01 Jun 2026 10:32:03 -0500
+ -- Robert Nelson <robertcnelson@gmail.com>  Tue, 15 Dec 2026 17:57:53 -0600
+
+mesa (26.3.2-2) unstable; urgency=medium
+
+  * patches: Restore patch checking TLSDESC support.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 10 Dec 2026 08:53:27 +0200
+
+mesa (26.3.2-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 09 Dec 2026 19:05:13 +0200
+
+mesa (26.3.1-1) experimental; urgency=medium
+
+  * New upstream release.
+  * patches: Drop upstreamed patch.
+  * patches: Drop hurd patches; not sent upstream after several years,
+    and FTBFS anyway due to missing libdrm.
+  * rules: Drop anti-lag vulkan layer, removed upstream.
+  * control: Add venus-protocol-dev to build-depends.
+  * rules: Remove a new binary meant for CI.
+  * rules: Handle installing other vulkan configs.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Mon, 23 Nov 2026 16:33:11 +0200
+
+mesa (26.2.8-2) unstable; urgency=medium
+
+  * rules: Re-enable gles1, toolkits are still not ready to fully drop it.
+    (Closes: #1156106)
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 02 Dec 2026 14:22:12 +0200
+
+mesa (26.2.8-1) unstable; urgency=medium
+
+  * New upstream release.
+  * patches: Drop upstreamed patch.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Sun, 29 Nov 2026 13:34:44 +0200
+
+mesa (26.2.7-1) unstable; urgency=medium
+
+  * New upstream release.
+  * debian/patches/meson-check-TLSDESC-support-with-a-shared-library.patch:
+    - Add patch to ensure platforms without TLSDESC don't try to use it.
+      Closes: #1153522.
+  * debian/patches/src_glx_dri_common.h.diff: refreshed.
+  * d/p/do-not-use-D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1.patch:
+    - Fix FTBFS on the d3d12 gallium driver. Closes: #1154462.
+
+ -- Emilio Pozuelo Monfort <pochu@debian.org>  Mon, 23 Nov 2026 18:36:51 +0100
+
+mesa (26.2.6-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 29 Oct 2026 19:10:25 +0200
+
+mesa (26.2.5-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Fri, 16 Oct 2026 13:20:48 +0300
+
+mesa (26.2.4-1) unstable; urgency=medium
+
+  [ Daniel van Vugt ]
+  * Add lp2143073.patch (LP: #2143073)
+
+  [ Timo Aaltonen ]
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 01 Oct 2026 21:34:10 +0300
+
+mesa (26.2.3-2) unstable; urgency=medium
+
+  * Migrate to llvm-22.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Mon, 21 Sep 2026 20:07:32 +0300
+
+mesa (26.2.3-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 17 Sep 2026 22:07:45 +0300
+
+mesa (26.2.2-2) unstable; urgency=medium
+
+  * install: Clean up defaults cruft.
+  * Upload to unstable.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 09 Sep 2026 22:13:03 +0300
+
+mesa (26.2.2-1) experimental; urgency=medium
+
+  * New upstream release.
+  * rules: Re-enable radeonsi/radv on armhf.
+  * rules: Drop ppc64 from NVK_ARCHS (Closes: #1146470), and x32 too (FTBFS).
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Tue, 08 Sep 2026 08:56:45 +0300
+
+mesa (26.2.1-4) experimental; urgency=medium
+
+  * rules: Disable radeonsi/radv on armhf, FTBFS.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 26 Aug 2026 11:19:13 +0300
+
+mesa (26.2.1-3) experimental; urgency=medium
+
+  * patches: Attempt to fix build on armhf.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 26 Aug 2026 10:15:52 +0300
+
+mesa (26.2.1-2) experimental; urgency=medium
+
+  * rules: Big-endian archs fail to build rusticl, so drop them from
+    RUSTICL_ARCHS.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 20 Aug 2026 18:12:07 +0300
+
+mesa (26.2.1-1) experimental; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 20 Aug 2026 15:18:36 +0300
+
+mesa (26.2.0-1) experimental; urgency=medium
+
+  * rules: Fix some dri/vulkan defaults.
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Tue, 11 Aug 2026 16:44:56 +0300
+
+mesa (26.2.0~rc3-1) experimental; urgency=medium
+
+  * New upstream release candidate.
+  * Handle installing dri/vulkan defaults in a somewhat better way.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Mon, 03 Aug 2026 18:09:46 +0300
+
+mesa (26.2.0~rc1-1) experimental; urgency=medium
+
+  * New upstream release candidate.
+  * mesa-libgallium, mesa-vulkan-drivers.install: Include new drirc
+    configs.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Fri, 17 Jul 2026 16:05:10 +0300
+
+mesa (26.1.6-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 06 Aug 2026 10:19:20 +0300
+
+mesa (26.1.5-1) unstable; urgency=medium
+
+  [ Dylan Aïssi ]
+  * Bump directx-headers-dev to the minimum 1.619.1
+
+  [ Simon McVittie ]
+  * d/control.in: Reinstate mesa-va-drivers, mesa-vdpau-drivers as transitional
+    (Closes: #1127367, #1125977, #1125779)
+
+  [ Timo Aaltonen ]
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 16 Jul 2026 12:17:26 +0300
+
+mesa (26.1.4-1) unstable; urgency=medium
+
+  * New upstream release.
+  * rules: Enable freedreno on x86 too, for FEX.
+  * control: Bump libdrm-dev build-dep.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 02 Jul 2026 10:20:03 +0300
+
+mesa (26.1.2-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 17 Jun 2026 16:27:17 +0300
+
+mesa (26.1.0-1) experimental; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 07 May 2026 09:31:59 +0300
+
+mesa (26.1.0~rc3-1) experimental; urgency=medium
+
+  * New upstream release candidate.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 30 Apr 2026 09:44:53 +0300
+
+mesa (26.1.0~rc2-1) experimental; urgency=medium
+
+  * New upstream release candidate.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Tue, 28 Apr 2026 09:09:13 +0300
+
+mesa (26.1.0~rc1-1) experimental; urgency=medium
+
+  * New upstream release candidate.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 16 Apr 2026 10:40:58 +0300
 
 mesa (26.0.8-1) unstable; urgency=medium
 

@@ -1,0 +1,781 @@
+From 1da7e3f6e6806ece5e28862331a52ca3086b2c23 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 29/59] thames: Emit the body for dense convolution kernels
+
+For dense convolutions we have a single kernel, but we walk the input
+activation differently depending on the filter window and stride.
+
+In this commit we emit the code that is common to all dense
+convolutions.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |   4 +
+ .../thames/codegen/thames_conv_config.c       |  16 +
+ .../drivers/thames/codegen/thames_conv_emit.c | 381 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_conv_priv.h |  62 +++
+ .../drivers/thames/codegen/thames_emit.h      |  20 +
+ .../drivers/thames/codegen/thames_graph.c     |   3 +-
+ .../drivers/thames/codegen/thames_units.c     |  53 +++
+ .../drivers/thames/codegen/thames_units.h     |  25 ++
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_ml.c        |  11 +
+ 10 files changed, 575 insertions(+), 1 deletion(-)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_conv_emit.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 44133a9..71494ae 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -81,6 +81,10 @@ void thames_compile_add(struct thames_subgraph *subgraph,
+                         struct thames_operation *operation,
+                         struct thames_kernel_buffer *kernel);
+ 
++void thames_compile_conv(struct thames_subgraph *subgraph,
++                         struct thames_operation *operation,
++                         struct thames_kernel_buffer *kernel);
++
+ void thames_compile_nchw(struct thames_subgraph *subgraph,
+                          struct thames_operation *operation,
+                          struct thames_kernel_buffer *kernel);
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index 021cd62..01efffb 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -11,6 +11,20 @@
+ #include "thames_codegen.h"
+ #include "thames_conv_priv.h"
+ 
++static void
++build_chunk_body(struct conv_chunk *chunk, const struct thames_operation *operation,
++                 unsigned blocks, unsigned groups)
++{
++   const struct thames_conv *conv = &operation->conv;
++
++   chunk->shift_gap = conv->coefs.shift_offset - conv->coefs.scale_offset;
++   chunk->stores = conv_calc_chunk_stores(conv, blocks);
++   chunk->groups = groups;
++   chunk->skipped_stores = conv_choose_skipped_stores(groups);
++
++   assert(chunk->stores > chunk->skipped_stores);
++}
++
+ static void
+ build_weights_template(__SE_TEMPLATE_v2 *template, const struct thames_operation *operation,
+                        unsigned pixel_blocks)
+@@ -271,6 +285,8 @@ build_chunk_configs(struct thames_subgraph *subgraph,
+    const unsigned pixel_blocks = conv_calc_pixel_blocks(pixels);
+    struct conv_configs *configs;
+ 
++   build_chunk_body(chunk, operation, pixel_blocks, conv->channel_groups);
++
+    configs = alloc_conv_configs(subgraph, chunk);
+ 
+    build_weights_template(&configs->weights_template, operation, pixel_blocks);
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+new file mode 100644
+index 0000000..6d9a805
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -0,0 +1,381 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++#include "thames_conv_priv.h"
++#include "thames_emit.h"
++#include "thames_kernel_buffer.h"
++#include "thames_units.h"
++
++#include "asm/assembler.h"
++
++#define CONV_WARMUP_INTERLEAVES 3u
++
++#define CONV_DELAY_RECEIVE 3u
++
++#define CONV_DELAY_LEAD 3u
++
++#define CONV_HWAOPEN_BIAS_LOW  0x8u
++#define CONV_HWAOPEN_BIAS_HIGH 0x9u
++#define CONV_HWAOPEN_SCALE     0xau
++#define CONV_HWAOPEN_SHIFT     0xbu
++
++#define CONV_CONFIGS_OFFSET(field) ((uint32_t)offsetof(struct conv_configs, field))
++
++static void
++set_loop_branch(struct thames_emitter *emitter, unsigned loop)
++{
++   thames_emit_patch_branch(emitter, thames_emit_position(emitter) - 1, loop);
++}
++
++static void
++emit_opens(struct thames_emitter *emitter, const struct conv_chunk *chunk)
++{
++   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, chunk->configs, THAMES_UNITS_REG_CONFIGS_BASE));
++
++   EMIT(ADDD_I(D1, CONV_REG_WEIGHT_BASE, 0x0u, CONV_REG_WEIGHT_CURSOR));
++
++   EMIT(ADDD_I(D1, CONV_REG_TILE_BASE, 0x0u, CONV_REG_ACTIVATIONS_CURSOR));
++
++   THAMES_UNITS_OPEN_SE0(CONV_CONFIGS_OFFSET(weights_template), CONV_REG_WEIGHT_CURSOR);
++   thames_units_open_mma(emitter, CONV_CONFIGS_OFFSET(mma_config), CONV_CONFIGS_OFFSET(mma_offset));
++
++   THAMES_UNITS_OPEN_SE1(CONV_CONFIGS_OFFSET(activations_template), CONV_REG_ACTIVATIONS_CURSOR);
++
++   EMIT(ADDD_I(D1, CONV_REG_BIAS_BASE, 0x0u, CONV_REG_BIAS_TABLE));
++   EMIT(ADDD_I(D1, CONV_REG_SCALE_BASE, 0x0u, CONV_REG_SCALE_ROW));
++   EMIT(ADDD_I(D1, CONV_REG_SCALE_BASE, chunk->shift_gap, CONV_REG_SHIFT_ROW));
++
++   EMIT(MVKU32(L1, 0x0u, CONV_REG_ZERO));
++   EMIT(MVKU32(L1, 0x1u, CONV_REG_ONE));
++   thames_units_open_bias_table(emitter, CONV_CONFIGS_OFFSET(bias_table_template));
++   thames_units_open_scale_table(emitter, CONV_CONFIGS_OFFSET(scale_table_template));
++
++   thames_units_open_paced_store(emitter, CONV_CONFIGS_OFFSET(store_template));
++}
++
++static void
++emit_preload(struct thames_emitter *emitter)
++{
++   unsigned loop;
++
++   EMIT(MVKU32(L1, CONV_PRELOAD_ROWS, CONV_REG_LOOP_COUNT));
++
++   EMIT(UNPROT(0x1u, 1u));
++   EMIT(ADDD_I(D1, CONV_REG_LOOP_COUNT, -1, CONV_REG_LOOP_COUNT));
++
++   loop = thames_emit_position(emitter);
++   EMIT(HWALDB(L2, SE1PP, 1u));
++   EMIT(ADDW_I_P(PRED(CONV_REG_LOOP_COUNT), D1, CONV_REG_LOOP_COUNT, (-1), CONV_REG_LOOP_COUNT, 1u));
++   EMIT(B_P(PRED(CONV_REG_LOOP_COUNT), B1, 0, 0u));
++   set_loop_branch(emitter, loop);
++
++   EMIT(PROTCLR());
++}
++
++static void
++emit_open_bias_and_scale(struct thames_emitter *emitter)
++{
++   EMIT(CMPEQW_I(L1, CONV_REG_ZERO, 0, CONV_REG_OPEN_BIAS_PREDICATE, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS0, 1u));
++   EMIT(CMPEQW_I(L1, CONV_REG_ONE, 1, CONV_REG_OPEN_SCALE_PREDICATE, 0u));
++
++   EMIT(VLD32B_SA_P(PRED(CONV_REG_OPEN_SCALE_PREDICATE), D1, CONV_REG_SCALE_ROW, SA3, CONV_REG_SCALE, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS1, 0u));
++
++   EMIT(VLD32B_SA_PI_P(PRED(CONV_REG_OPEN_SCALE_PREDICATE), D1, CONV_REG_SHIFT_ROW, SA3, CONV_REG_SHIFT, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS2, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS3, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_OPEN_SCALE_PREDICATE), L2, CONV_REG_SCALE, CONV_REG_SCALE, CONV_HWAOPEN_SCALE, MMA0, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_OPEN_SCALE_PREDICATE), L2, CONV_REG_SHIFT, CONV_REG_SHIFT, CONV_HWAOPEN_SHIFT, MMA0, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), L2, CONV_REG_BIAS1, CONV_REG_BIAS0, CONV_HWAOPEN_BIAS_LOW, MMA0, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_OPEN_BIAS_PREDICATE), L2, CONV_REG_BIAS3, CONV_REG_BIAS2, CONV_HWAOPEN_BIAS_HIGH, MMA0, 0u));
++}
++
++static void
++emit_warmup(struct thames_emitter *emitter)
++{
++   const int seed_step = -(int)(CONV_RAMP_TRANSFERS + CONV_WARMUP_INTERLEAVES + 1u);
++   unsigned loop;
++
++   EMIT(MVKU32(L1, CONV_WARMUP_OPERATIONS, CONV_REG_LOOP_COUNT));
++   EMIT(UNPROT(0x1u));
++
++   for (unsigned i = 0; i < CONV_RAMP_TRANSFERS; i++) {
++      EMIT(HWAOPXFER(S1, 1u));
++      EMIT(HWALDAB(L2, 0u));
++   }
++
++   for (unsigned i = 0; i < CONV_WARMUP_INTERLEAVES - 1u; i++) {
++      EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_DISCARD, 1u));
++      EMIT(HWAOPXFER(S1, 1u));
++      EMIT(HWALDAB(L2, 0u));
++   }
++
++   EMIT(ADDD_I(D1, CONV_REG_LOOP_COUNT, seed_step, CONV_REG_LOOP_COUNT, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_DISCARD, 1u));
++   EMIT(HWAOPXFER(S1, 1u));
++   EMIT(HWALDAB(L2, 0u));
++
++   loop = thames_emit_position(emitter);
++   EMIT(ADDW_I_P(PRED(CONV_REG_LOOP_COUNT), D1, CONV_REG_LOOP_COUNT, (-1), CONV_REG_LOOP_COUNT, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_DISCARD, 1u));
++   EMIT(HWAOPXFER(S1, 1u));
++   EMIT(HWALDAB(L2, 1u));
++   EMIT(B_P(PRED(CONV_REG_LOOP_COUNT), B1, 0, 0u));
++   set_loop_branch(emitter, loop);
++
++   for (unsigned i = 0; i < CONV_RAMP_TRANSFERS; i++)
++      EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_DISCARD));
++
++   thames_emit_nop(emitter, CONV_DELAY_RECEIVE);
++   EMIT(PROT());
++}
++
++static void
++emit_reopen_scale(struct thames_emitter *emitter)
++{
++   EMIT(HWAOPEN_P(PRED(CONV_REG_GROUP_SCALE_PREDICATE), L2, CONV_REG_SCALE, CONV_REG_SCALE, CONV_HWAOPEN_SCALE, MMA0, 1u));
++   EMIT(ADDW_I(D1, CONV_REG_OPEN_SCALE_PREDICATE, -1, CONV_REG_OPEN_SCALE_PREDICATE, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_GROUP_SCALE_PREDICATE), L2, CONV_REG_SHIFT, CONV_REG_SHIFT, CONV_HWAOPEN_SHIFT, MMA0, 0u));
++}
++
++static void
++emit_load_bias(struct thames_emitter *emitter)
++{
++   EMIT(CMPEQW_I(L1, CONV_REG_ZERO, 0, CONV_REG_GROUP_BIAS_PREDICATE, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS0, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS1, 1u));
++   EMIT(MV(D2, CONV_REG_STORE_COUNT, CONV_REG_LOOP_COUNT, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS2, 0u));
++
++   EMIT(VLD8W_PI_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), D1, CONV_REG_BIAS_TABLE, SA1, CONV_REG_BIAS3, 0u));
++}
++
++static void
++emit_group_lead(struct thames_emitter *emitter)
++{
++   EMIT(UNPROT(0x1u));
++
++   for (unsigned i = 0; i < CONV_LEAD_OPERATIONS; i++) {
++      EMIT(HWAOP(S1, LDA, 1u));
++      EMIT(HWALDAB(L2, 0u));
++   }
++
++   thames_emit_nop(emitter, CONV_DELAY_LEAD);
++   EMIT(PROT());
++}
++
++static void
++emit_ramp(struct thames_emitter *emitter, unsigned skipped_stores)
++{
++   const int seed_step = -(int)(skipped_stores + 1u);
++   ASSERTED unsigned ramp_start;
++
++   thames_emit_keep_span_in_fetch_packet(emitter, CONV_RAMP_WORDS, CONV_STEADY_WORDS);
++
++   ramp_start = thames_emit_position(emitter);
++
++   EMIT(UNPROT(0x1u));
++
++   for (unsigned i = 0; i < CONV_RAMP_TRANSFERS; i++) {
++      EMIT(HWAOPXFERB(S1, 1u));
++      EMIT(HWALDAB(L2, 0u));
++   }
++
++   for (unsigned i = 0; i < CONV_RAMP_RECEIVES - 1u; i++) {
++      EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 1u));
++      EMIT(HWAOPXFERB(S1, 1u));
++      EMIT(HWALDAB(L2, 0u));
++   }
++
++   EMIT(ADDD_I(D2, CONV_REG_LOOP_COUNT, seed_step, CONV_REG_LOOP_COUNT, 1u));
++   EMIT(MV(D1, CONV_REG_GROUP_STORE_ORIGIN, CONV_REG_STORE_CURSOR, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 1u));
++   EMIT(HWAOPXFERB(S1, 1u));
++   EMIT(HWALDAB(L2, 0u));
++
++   assert((thames_emit_position(emitter) - ramp_start) == CONV_RAMP_WORDS);
++}
++
++static void
++emit_steady(struct thames_emitter *emitter)
++{
++   unsigned loop = thames_emit_position(emitter);
++
++   assert(thames_emit_span_fits_fetch_packet(emitter, 0u, CONV_STEADY_WORDS));
++
++   EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 1u));
++   EMIT(ADDW_I_P(PRED(CONV_REG_LOOP_COUNT), D1, CONV_REG_LOOP_COUNT, (-1), CONV_REG_LOOP_COUNT, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 1u));
++   EMIT(HWAOPXFERB(S1, 1u));
++   EMIT(HWALDAB(L2, 1u));
++   EMIT(B_P(PRED(CONV_REG_LOOP_COUNT), B1, 0, 0u));
++   set_loop_branch(emitter, loop);
++
++   assert((thames_emit_position(emitter) - loop) == CONV_STEADY_WORDS);
++}
++
++static void
++emit_drain_close(struct thames_emitter *emitter, unsigned receives)
++{
++   for (unsigned i = 0; i < receives; i++) {
++      EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 0u));
++   }
++
++   for (unsigned i = 0; i < CONV_DRAIN_STORES; i++)
++      EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 0u));
++
++   EMIT(PROT());
++}
++
++static void
++emit_drain(struct thames_emitter *emitter)
++{
++   EMIT(MV(D1, CONV_REG_STORE_CURSOR, CONV_REG_GROUP_STORE_ORIGIN, 1u));
++   EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 0u));
++
++   emit_drain_close(emitter, CONV_DRAIN_RECEIVES - 1u);
++}
++
++static void
++emit_group_drain(struct thames_emitter *emitter)
++{
++   EMIT(MV(D1, CONV_REG_STORE_CURSOR, CONV_REG_GROUP_STORE_ORIGIN, 1u));
++   EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 1u));
++   EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 1u));
++   EMIT(HWAXFER(L1, CMAT, MMA_ANY, 0u));
++
++   for (unsigned i = 1; i < CONV_GROUP_DRAIN_TRANSFERS; i++) {
++      EMIT(VST32B_SA(D2, CONV_REG_RESULT, CONV_REG_STORE_CURSOR, 1u));
++      EMIT(HWARCVS(S2, 0x0, MMA0, CONV_REG_RESULT, 1u));
++      EMIT(HWAXFER(L1, CMAT, MMA_ANY, 0u));
++   }
++
++   emit_drain_close(emitter, CONV_DRAIN_RECEIVES);
++}
++
++static void
++emit_reopen_bias(struct thames_emitter *emitter)
++{
++   EMIT(CMPEQW_I(L1, CONV_REG_ZERO, 0, CONV_REG_GROUP_BIAS_PREDICATE, 1u));
++   EMIT(CMPEQW_I(S1, CONV_REG_ONE, 1, CONV_REG_GROUP_SCALE_PREDICATE, 0u));
++
++   EMIT(HWAOPEN_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), L2, CONV_REG_BIAS1, CONV_REG_BIAS0, CONV_HWAOPEN_BIAS_LOW, MMA0, 1u));
++   EMIT(VLD32B_SA_P(PRED(CONV_REG_GROUP_SCALE_PREDICATE), D1, CONV_REG_SCALE_ROW, SA3, CONV_REG_SCALE, 0u));
++
++   EMIT(VLD32B_SA_PI_P(PRED(CONV_REG_GROUP_SCALE_PREDICATE), D1, CONV_REG_SHIFT_ROW, SA3, CONV_REG_SHIFT, 1u));
++   EMIT(HWAOPEN_P(PRED(CONV_REG_GROUP_BIAS_PREDICATE), L2, CONV_REG_BIAS3, CONV_REG_BIAS2, CONV_HWAOPEN_BIAS_HIGH, MMA0, 0u));
++}
++
++static void
++emit_group_loop(struct thames_emitter *emitter, const struct conv_chunk *chunk)
++{
++   unsigned loop;
++
++   EMIT(MVKU32(L1, 0x1u, CONV_REG_GROUP_INDEX));
++
++   loop = thames_emit_position(emitter);
++   emit_reopen_scale(emitter);
++   emit_load_bias(emitter);
++   emit_group_lead(emitter);
++   emit_ramp(emitter, chunk->skipped_stores);
++   emit_steady(emitter);
++   emit_group_drain(emitter);
++   emit_reopen_bias(emitter);
++
++   EMIT(ADDW_I(D1, CONV_REG_GROUP_INDEX, 0x1u, CONV_REG_GROUP_INDEX));
++   EMIT(MVKU32(L1, chunk->groups, CONV_REG_GROUP_COUNT));
++   EMIT(CMPGTW(L1, CONV_REG_GROUP_COUNT, CONV_REG_GROUP_INDEX, A0));
++   thames_emit_loop_end(emitter, loop);
++}
++
++static void
++emit_groups(struct thames_emitter *emitter, const struct conv_chunk *chunk)
++{
++   EMIT(ADDW_I(D1, CONV_REG_OPEN_SCALE_PREDICATE, -1, CONV_REG_OPEN_SCALE_PREDICATE));
++   thames_emit_nop(emitter, 1u);
++   emit_load_bias(emitter);
++
++   EMIT(MV(D1, THAMES_REG_PARAMS_BASE, CONV_REG_PARAMS_BACKUP));
++   EMIT(MV(D1, CONV_REG_STORE_BASE, CONV_REG_GROUP_STORE_ORIGIN));
++
++   emit_ramp(emitter, chunk->skipped_stores);
++   emit_steady(emitter);
++
++   if (chunk->groups == 1u)
++      emit_drain(emitter);
++   else
++      emit_group_drain(emitter);
++
++   emit_reopen_bias(emitter);
++
++   if (chunk->groups > 1u)
++      emit_group_loop(emitter, chunk);
++
++   EMIT(SACLOSE(C2, 0u));
++   EMIT(SACLOSE(C2, 0x1u));
++   EMIT(SACLOSE(C2, 0x2u));
++   EMIT(SACLOSE(C2, 0x3u));
++
++   EMIT(MV(D1, CONV_REG_PARAMS_BACKUP, THAMES_REG_PARAMS_BASE));
++}
++
++void
++thames_conv_emit_body(struct thames_emitter *emitter,
++                      const struct conv_chunk *chunk)
++{
++   emit_opens(emitter, chunk);
++   EMIT(MVKU32(L1, chunk->stores, CONV_REG_STORE_COUNT));
++   emit_preload(emitter);
++   emit_open_bias_and_scale(emitter);
++   emit_warmup(emitter);
++   emit_groups(emitter, chunk);
++}
++
++void
++thames_conv_emit_closes(struct thames_emitter *emitter)
++{
++   EMIT(SECLOSE(D2, 0u));
++   EMIT(SECLOSE(D2, 1u));
++   EMIT(HWACLOSE(S1));
++}
++
++void
++thames_compile_conv(struct thames_subgraph *subgraph,
++                    struct thames_operation *operation,
++                    struct thames_kernel_buffer *kernel)
++{
++   const struct thames_tensor *input;
++   const struct thames_tensor *output;
++   struct conv_chunk chunks[CONV_CHUNK_KINDS] = {0};
++
++   input = thames_find_tensor(subgraph, operation->input_idx[0]);
++   output = thames_find_tensor(subgraph, operation->output_idx);
++
++   assert(input && output);
++   assert(!thames_tensor_is_host_edge(subgraph, output));
++
++   thames_conv_build_configs(subgraph, operation, chunks, input, output);
++   operation->constants_slot = chunks[CONV_CHUNK_FULL].configs;
++   operation->constants_size = subgraph->constants_size - operation->constants_slot;
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index c04b1f7..aef4644 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -23,12 +23,24 @@
+ 
+ #define CONV_BIAS_ROW THAMES_CONV_MMA_VECTOR
+ 
++#define CONV_RAMP_TRANSFERS 16u
+ #define CONV_DRAIN_RECEIVES 16u
+ 
++#define CONV_RAMP_RECEIVES 4u
+ #define CONV_DRAIN_STORES  4u
+ 
++#define CONV_RAMP_BOUNDARY_WORDS 6u
++
++#define CONV_RAMP_WORDS                                              \
++   (1u + CONV_RAMP_TRANSFERS * 2u + (CONV_RAMP_RECEIVES - 1u) * 3u + \
++    CONV_RAMP_BOUNDARY_WORDS)
++#define CONV_STEADY_WORDS 7u
++
+ #define CONV_PIPELINE_STORES (CONV_DRAIN_RECEIVES + CONV_DRAIN_STORES)
+ 
++#define CONV_PRELOAD_ROWS          THAMES_CONV_MMA_VECTOR
++#define CONV_WARMUP_OPERATIONS     THAMES_CONV_MMA_VECTOR
++#define CONV_LEAD_OPERATIONS       THAMES_CONV_MMA_VECTOR
+ #define CONV_GROUP_DRAIN_TRANSFERS THAMES_CONV_MMA_VECTOR
+ 
+ #define CONV_CONFIG_SIZE 64u
+@@ -37,15 +49,59 @@ _Static_assert(sizeof(__SE_TEMPLATE_v2) == CONV_CONFIG_SIZE, "");
+ _Static_assert(sizeof(__SA_TEMPLATE_v1) == CONV_CONFIG_SIZE, "");
+ _Static_assert(sizeof(__HWA_CONFIG_REG_v1) == CONV_CONFIG_SIZE, "");
+ 
++#define CONV_REG_TILE_BASE  THAMES_UNITS_REG_FILL_TILE_BASE
++#define CONV_REG_STORE_BASE A10
++
++#define CONV_REG_WEIGHT_CURSOR      D8
++#define CONV_REG_ACTIVATIONS_CURSOR D9
++#define CONV_REG_BIAS_TABLE         A13
++#define CONV_REG_SCALE_ROW          A8
++#define CONV_REG_SHIFT_ROW          A9
++
++#define CONV_REG_WEIGHT_BASE A5
++#define CONV_REG_BIAS_BASE   D5
++#define CONV_REG_SCALE_BASE  D7
++
++#define CONV_REG_ZERO                  A15
++#define CONV_REG_ONE                   A14
++#define CONV_REG_OPEN_BIAS_PREDICATE   A0
++#define CONV_REG_OPEN_SCALE_PREDICATE  A1
++#define CONV_REG_GROUP_BIAS_PREDICATE  A2
++#define CONV_REG_GROUP_SCALE_PREDICATE A0
++
++#define CONV_REG_BIAS0   VBL2
++#define CONV_REG_BIAS1   VBL1
++#define CONV_REG_BIAS2   VB1
++#define CONV_REG_BIAS3   VBL3
++#define CONV_REG_SCALE   VB15
++#define CONV_REG_SHIFT   VB14
++#define CONV_REG_DISCARD VBL0
++
++#define CONV_REG_STORE_COUNT        A6
++#define CONV_REG_LOOP_COUNT         A0
++#define CONV_REG_RESULT             VB0
++#define CONV_REG_STORE_CURSOR       D0
++#define CONV_REG_GROUP_STORE_ORIGIN A4
++#define CONV_REG_PARAMS_BACKUP      A7
++#define CONV_REG_GROUP_INDEX        A3
++#define CONV_REG_GROUP_COUNT        A2
++
+ enum conv_chunk_kind {
+    CONV_CHUNK_FULL,
+    CONV_CHUNK_REMAINDER,
++   CONV_CHUNK_KINDS,
+ };
+ 
+ struct conv_chunk {
+    unsigned configs;
+    unsigned tile_read;
+    unsigned tile_write;
++
++   unsigned shift_gap;
++
++   unsigned stores;
++   unsigned groups;
++   unsigned skipped_stores;
+ };
+ 
+ struct conv_configs {
+@@ -55,6 +111,7 @@ struct conv_configs {
+    __SA_TEMPLATE_v1 bias_table_template;
+    __SA_TEMPLATE_v1 scale_table_template;
+    __HWA_CONFIG_REG_v1 mma_config;
++   uint8_t mma_offset[THAMES_CONV_MMA_VECTOR];
+ };
+ 
+ static inline unsigned
+@@ -90,4 +147,9 @@ void thames_conv_build_configs(struct thames_subgraph *subgraph,
+                                const struct thames_tensor *input,
+                                const struct thames_tensor *output);
+ 
++void thames_conv_emit_body(struct thames_emitter *emitter,
++                           const struct conv_chunk *chunk);
++
++void thames_conv_emit_closes(struct thames_emitter *emitter);
++
+ #endif /* THAMES_CONV_PRIV_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_emit.h b/src/gallium/drivers/thames/codegen/thames_emit.h
+index 842f8d8..b2a99eb 100644
+--- a/src/gallium/drivers/thames/codegen/thames_emit.h
++++ b/src/gallium/drivers/thames/codegen/thames_emit.h
+@@ -57,6 +57,26 @@ thames_emit_position(struct thames_emitter *emitter)
+    return (unsigned)(emitter->buf->cursor - emitter->buf->data);
+ }
+ 
++static inline bool
++thames_emit_span_fits_fetch_packet(struct thames_emitter *emitter, unsigned distance,
++                                   unsigned span)
++{
++   unsigned start = thames_emit_position(emitter) + distance;
++   unsigned end = start + span - 1u;
++   unsigned start_packet = start / THAMES_EMIT_FETCH_PACKET_WORDS;
++   unsigned end_packet = end / THAMES_EMIT_FETCH_PACKET_WORDS;
++
++   return start_packet == end_packet;
++}
++
++static inline void
++thames_emit_keep_span_in_fetch_packet(struct thames_emitter *emitter,
++                                      unsigned distance, unsigned span)
++{
++   while (!thames_emit_span_fits_fetch_packet(emitter, distance, span))
++      thames_emit_nop(emitter, 1u);
++}
++
+ #define THAMES_EMIT_DELAY_SLOTS 5u
+ 
+ static inline void
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 6be5371..a13ef5d 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -163,7 +163,8 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+          break;
+ 
+       case THAMES_OPERATION_TYPE_CONV:
+-         UNREACHABLE("Unsupported operation type");
++         thames_compile_conv(subgraph, operation, kernel);
++         break;
+ 
+       case THAMES_OPERATION_TYPE_TO_NCHW:
+       case THAMES_OPERATION_TYPE_FROM_NCHW:
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.c b/src/gallium/drivers/thames/codegen/thames_units.c
+index 14ce5aa..4307328 100644
+--- a/src/gallium/drivers/thames/codegen/thames_units.c
++++ b/src/gallium/drivers/thames/codegen/thames_units.c
+@@ -16,6 +16,48 @@ thames_units_load_config(struct thames_emitter *emitter, uint32_t offset)
+    thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
+ }
+ 
++void
++thames_units_start_mma_open(struct thames_emitter *emitter, uint32_t config_offset,
++                            uint32_t operand_offset)
++{
++   EMIT(VLD4D(D1, THAMES_UNITS_REG_CONFIGS_BASE, operand_offset, THAMES_UNITS_REG_MMA_OFFSET));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++
++   thames_units_load_config(emitter, config_offset);
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_MMA_CONFIG_HIGH));
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_MMA_CONFIG_LOW));
++   EMIT(HWAOPEN(C2, THAMES_UNITS_REG_MMA_CONFIG_CONTROL, THAMES_UNITS_REG_MMA_OFFSET, 0x0u, MMA0));
++}
++
++void
++thames_units_open_mma(struct thames_emitter *emitter, uint32_t config_offset,
++                      uint32_t operand_offset)
++{
++   thames_units_start_mma_open(emitter, config_offset, operand_offset);
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_FIRST);
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_SECOND);
++}
++
++void
++thames_units_open_bias_table(struct thames_emitter *emitter, uint32_t offset)
++{
++   thames_units_load_config(emitter, offset);
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_BIAS_TEMPLATE_HIGH));
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_BIAS_TEMPLATE_LOW));
++   EMIT(SAOPEN(C2, THAMES_UNITS_REG_BIAS_TEMPLATE_CONTROL, 1u));
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_SAOPEN);
++}
++
++void
++thames_units_open_scale_table(struct thames_emitter *emitter, uint32_t offset)
++{
++   thames_units_load_config(emitter, offset);
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_SCALE_TEMPLATE_HIGH));
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_SCALE_TEMPLATE_LOW));
++   EMIT(SAOPEN(C2, THAMES_UNITS_REG_SCALE_TEMPLATE_CONTROL, 3u));
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_SAOPEN);
++}
++
+ void
+ thames_units_open_store(struct thames_emitter *emitter, uint32_t offset)
+ {
+@@ -25,3 +67,14 @@ thames_units_open_store(struct thames_emitter *emitter, uint32_t offset)
+    EMIT(SAOPEN(C2, THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL, 0u));
+    thames_emit_nop(emitter, THAMES_UNITS_DELAY_SAOPEN);
+ }
++
++void
++thames_units_open_paced_store(struct thames_emitter *emitter, uint32_t offset)
++{
++   thames_units_load_config(emitter, offset);
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_SA0_TEMPLATE_HIGH));
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_SA0_TEMPLATE_LOW));
++   EMIT(SAOPEN(C2, THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL, 0u));
++   EMIT(SAOPEN(C2, THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL, 2u));
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_SAOPEN);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.h b/src/gallium/drivers/thames/codegen/thames_units.h
+index 8251b9b..3597793 100644
+--- a/src/gallium/drivers/thames/codegen/thames_units.h
++++ b/src/gallium/drivers/thames/codegen/thames_units.h
+@@ -21,12 +21,23 @@
+ #define THAMES_UNITS_REG_HALF_HIGH VBM0
+ #define THAMES_UNITS_REG_HALF_LOW  VBM1
+ 
++#define THAMES_UNITS_REG_MMA_OFFSET VB1
++
++#define THAMES_UNITS_REG_MMA_CONFIG_LOW         CUCR0
++#define THAMES_UNITS_REG_MMA_CONFIG_HIGH        CUCR1
++#define THAMES_UNITS_REG_MMA_CONFIG_CONTROL     CUCR1_CUCR0
+ #define THAMES_UNITS_REG_SA0_TEMPLATE_LOW       CUCR0
+ #define THAMES_UNITS_REG_SA0_TEMPLATE_HIGH      CUCR1
+ #define THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL   CUCR1_CUCR0
+ #define THAMES_UNITS_REG_SE_TEMPLATE_LOW        CUCR2
+ #define THAMES_UNITS_REG_SE_TEMPLATE_HIGH       CUCR3
+ #define THAMES_UNITS_REG_SE_TEMPLATE_CONTROL    CUCR3_CUCR2
++#define THAMES_UNITS_REG_SCALE_TEMPLATE_LOW     CUCR4
++#define THAMES_UNITS_REG_SCALE_TEMPLATE_HIGH    CUCR5
++#define THAMES_UNITS_REG_SCALE_TEMPLATE_CONTROL CUCR5_CUCR4
++#define THAMES_UNITS_REG_BIAS_TEMPLATE_LOW      CUCR6
++#define THAMES_UNITS_REG_BIAS_TEMPLATE_HIGH     CUCR7
++#define THAMES_UNITS_REG_BIAS_TEMPLATE_CONTROL  CUCR7_CUCR6
+ 
+ #define THAMES_UNITS_CONFIG_HALF 32u
+ 
+@@ -63,8 +74,22 @@
+       thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_SECOND);                                \
+    } while (0)
+ 
++#define THAMES_UNITS_REG_FILL_TILE_BASE D4
++
+ void thames_units_load_config(struct thames_emitter *emitter, uint32_t offset);
+ 
++void thames_units_start_mma_open(struct thames_emitter *emitter, uint32_t config_offset,
++                                 uint32_t operand_offset);
++
++void thames_units_open_mma(struct thames_emitter *emitter, uint32_t config_offset,
++                           uint32_t operand_offset);
++
++void thames_units_open_bias_table(struct thames_emitter *emitter, uint32_t offset);
++
++void thames_units_open_scale_table(struct thames_emitter *emitter, uint32_t offset);
++
+ void thames_units_open_store(struct thames_emitter *emitter, uint32_t offset);
+ 
++void thames_units_open_paced_store(struct thames_emitter *emitter, uint32_t offset);
++
+ #endif /* THAMES_UNITS_H */
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 8426baa..1ddaca6 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -6,6 +6,7 @@ files_thames = files(
+   'codegen/thames_coefs.c',
+   'codegen/thames_conv_coefs.c',
+   'codegen/thames_conv_config.c',
++  'codegen/thames_conv_emit.c',
+   'codegen/thames_conv_schedule.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index e0874f9..5325072 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -228,17 +228,28 @@ static void
+ dump_op_constants(struct thames_subgraph *subgraph)
+ {
+    const uint8_t *constants;
++   const uint8_t *coefs;
++   unsigned coefs_size;
+    unsigned index = 0;
++   char coefs_name[64];
+    char name[64];
+ 
+    util_dynarray_foreach (&subgraph->operations, struct thames_operation,
+                           operation) {
++      snprintf(coefs_name, sizeof(coefs_name),
++               "thames-%03u-op-%03u-coefs.bin", subgraph->index, index);
+       snprintf(name, sizeof(name), "thames-%03u-op-%03u-constants.bin",
+                subgraph->index, index);
+       index++;
+ 
+       constants = subgraph->constants_data + operation->constants_slot;
+       dump_bytes(name, constants, operation->constants_size);
++
++      if (operation->type == THAMES_OPERATION_TYPE_CONV) {
++         coefs = subgraph->constants_data + operation->conv.coefs.weights_offset;
++         coefs_size = operation->conv.coefs.shift_offset + operation->ofm.channels - operation->conv.coefs.weights_offset;
++         dump_bytes(coefs_name, coefs, coefs_size);
++      }
+    }
+ }
+ 
+-- 
+2.55.0
+

@@ -1,0 +1,120 @@
+From 7f2f983d5c781e1ba26a3dace5f89421abf57276 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 24/59] thames: Accept the ADD operations that we can support
+
+Check that we don't get ADDs in the subgraph that we won't be able to
+properly compute with our kernel.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_add.c       | 49 +++++++++++++++++++
+ .../drivers/thames/codegen/thames_codegen.h   |  3 ++
+ src/gallium/drivers/thames/thames_ml.c        | 10 ++--
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_add.c b/src/gallium/drivers/thames/codegen/thames_add.c
+index f6aebe8..54280fd 100644
+--- a/src/gallium/drivers/thames/codegen/thames_add.c
++++ b/src/gallium/drivers/thames/codegen/thames_add.c
+@@ -145,6 +145,55 @@ thames_add_calc_quant(struct thames_add *add,
+    add->bias = calc_stepped_quotient(bias, m2) * m2;
+ }
+ 
++bool
++thames_add_is_supported(const struct pipe_ml_operation *operation)
++{
++   const struct pipe_tensor *input0, *input1, *output;
++   double scale[ADD_INPUTS];
++   unsigned plane_size;
++   unsigned fine_input;
++   int32_t m1, m2;
++
++   if (operation->input_count != ADD_INPUTS || operation->output_count != 1)
++      return false;
++
++   input0 = operation->input_tensors[0];
++   input1 = operation->input_tensors[1];
++   output = operation->output_tensors[0];
++
++   if (input0->data || input1->data) {
++      DBG("add: a constant input is not supported\n");
++      return false;
++   }
++
++   if (!thames_tensor_is_per_tensor_int8(input0))
++      return false;
++
++   if (!thames_tensor_is_per_tensor_int8(input1))
++      return false;
++
++   if (!thames_tensor_is_per_tensor_int8(output))
++      return false;
++
++   if (operation->add.relu)
++      return false;
++
++   plane_size = output->dims[1] * output->dims[2];
++   if (ALIGN_POT(plane_size, ADD_ELEMENTS_PER_TRIP) > thames_calc_channel_pitch(plane_size))
++      return false;
++
++   scale[0] = input0->scale;
++   scale[1] = input1->scale;
++   if (!(scale[0] > 0.0 && scale[1] > 0.0 && output->scale > 0.0))
++      return false;
++
++   fine_input = choose_fine_input(scale);
++   if (!calc_factors_in_range(scale[fine_input], scale[1 - fine_input], output->scale, &m1, &m2))
++      return false;
++
++   return true;
++}
++
+ static void
+ emit_constant_loads(struct thames_emitter *emitter)
+ {
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 913139b..01e0940 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -12,6 +12,7 @@
+ 
+ #include "../thames_ml.h"
+ 
++struct pipe_ml_operation;
+ struct thames_kernel_buffer;
+ struct thames_emitter;
+ 
+@@ -53,6 +54,8 @@ int32_t thames_calc_branch_offset(struct thames_emitter *emitter, unsigned branc
+ #define THAMES_A11_SLOT      0x88u
+ #define THAMES_A12_SLOT      0x90u
+ 
++bool thames_add_is_supported(const struct pipe_ml_operation *operation);
++
+ void thames_add_calc_quant(struct thames_add *add,
+                            const struct thames_tensor *input0,
+                            const struct thames_tensor *input1,
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 591feaf..568eaf4 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -142,9 +142,13 @@ bool
+ thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                               const struct pipe_ml_operation *operation)
+ {
+-   DBG("operation type %d is not supported\n", operation->type);
+-
+-   return false;
++   switch (operation->type) {
++   case PIPE_ML_OPERATION_TYPE_ADD:
++      return thames_add_is_supported(operation);
++   default:
++      DBG("operation type %d is not supported\n", operation->type);
++      return false;
++   }
+ }
+ 
+ static unsigned
+-- 
+2.55.0
+

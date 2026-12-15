@@ -1,0 +1,732 @@
+From 15e384a8109e90795a194773e3e536e6e4f83f6e Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 12/59] thames: Add tensor arena allocation algorithm
+
+Place tensors in L2 SRAM with liveness analysis, spilling to DDR if
+needed.
+
+Not called yet, will be called after lowering the operations and before
+compiling.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_arena.c     | 417 ++++++++++++++++++
+ src/gallium/drivers/thames/thames_arena.h     |  13 +
+ src/gallium/drivers/thames/thames_device.c    |   3 +
+ src/gallium/drivers/thames/thames_device.h    |   3 +
+ src/gallium/drivers/thames/thames_l2.h        |  18 +
+ src/gallium/drivers/thames/thames_ml.c        |  66 +++
+ src/gallium/drivers/thames/thames_ml.h        |  25 ++
+ src/gallium/drivers/thames/thames_operation.h |  34 ++
+ 9 files changed, 580 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/thames_arena.c
+ create mode 100644 src/gallium/drivers/thames/thames_arena.h
+ create mode 100644 src/gallium/drivers/thames/thames_l2.h
+
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 3673355..d1fa628 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_thames = files(
++  'thames_arena.c',
+   'thames_device.c',
+   'thames_lower.c',
+   'thames_ml.c',
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+new file mode 100644
+index 0000000..b096471
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -0,0 +1,417 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <stdlib.h>
++
++#include "util/log.h"
++#include "util/macros.h"
++
++#include "thames_arena.h"
++#include "thames_device.h"
++#include "thames_l2.h"
++
++static unsigned
++calc_slot_reserved(const struct thames_tensor *tensor, unsigned overread)
++{
++   const unsigned image_size = thames_tensor_get_image_size(tensor);
++
++   return ALIGN_POT(image_size + overread, THAMES_L2_SLOT_ALIGN) + THAMES_LOAD_OVERREAD;
++}
++
++struct slot_interval {
++   struct thames_tensor *tensor;
++   struct thames_address_range *address_range;
++   unsigned first_use;
++   unsigned last_use;
++   unsigned reserved;
++};
++
++static struct slot_interval *
++find_interval(struct slot_interval *slots, unsigned count, unsigned index)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (slots[i].tensor && slots[i].tensor->index == index)
++         return &slots[i];
++
++   return NULL;
++}
++
++static void
++extend_interval(struct slot_interval *slots, unsigned count, unsigned index,
++                unsigned at)
++{
++   struct slot_interval *slot = find_interval(slots, count, index);
++
++   if (!slot)
++      return;
++
++   slot->first_use = MIN2(slot->first_use, at);
++   slot->last_use = MAX2(slot->last_use, at);
++}
++
++static void
++gather_intervals(const struct thames_subgraph *subgraph,
++                 struct slot_interval *slots, unsigned count)
++{
++   unsigned at = 0;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation,
++                          operation) {
++      for (unsigned i = 0; i < operation->input_count; i++)
++         extend_interval(slots, count, operation->input_idx[i], at);
++      extend_interval(slots, count, operation->output_idx, at);
++      at++;
++   }
++}
++
++static void
++build_slot_intervals(const struct thames_subgraph *subgraph,
++                     struct slot_interval *slots, unsigned count)
++{
++   const unsigned operations =
++      util_dynarray_num_elements(&subgraph->operations, struct thames_operation);
++
++   for (unsigned i = 0; i < count; i++) {
++      slots[i].first_use = operations;
++      slots[i].last_use = 0;
++   }
++
++   gather_intervals(subgraph, slots, count);
++
++   for (unsigned i = 0; i < count; i++) {
++      if (slots[i].first_use > slots[i].last_use) {
++         slots[i].first_use = 0;
++         slots[i].last_use = 0;
++         if (operations)
++            slots[i].last_use = operations - 1;
++      }
++   }
++}
++
++static bool
++intervals_overlap(const struct slot_interval *one,
++                  const struct slot_interval *other)
++{
++   const bool one_before_other_ends = one->first_use <= other->last_use;
++   const bool other_before_one_ends = other->first_use <= one->last_use;
++
++   return one_before_other_ends && other_before_one_ends;
++}
++
++static void
++place_shared_slots(struct thames_subgraph *subgraph)
++{
++   unsigned count =
++      util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor);
++   struct slot_interval *slots;
++   bool *placed;
++   unsigned i = 0;
++
++   slots = calloc(count, sizeof(*slots));
++   placed = calloc(count, sizeof(*placed));
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      if (tensor->address_range.region != THAMES_REGION_IO)
++         continue;
++
++      if (thames_tensor_is_host_edge(subgraph, tensor))
++         continue;
++
++      slots[i].tensor = tensor;
++      slots[i].reserved = calc_slot_reserved(tensor, 0);
++      i++;
++   }
++
++   count = i;
++   build_slot_intervals(subgraph, slots, count);
++
++   for (unsigned round = 0; round < count; round++) {
++      unsigned pick = count;
++      unsigned offset = 0;
++      bool moved = true;
++
++      for (i = 0; i < count; i++)
++         if (!placed[i] && (pick == count || slots[i].first_use < slots[pick].first_use))
++            pick = i;
++
++      while (moved) {
++         moved = false;
++
++         for (i = 0; i < count; i++) {
++            unsigned base;
++            unsigned slot_end;
++            unsigned pick_end;
++
++            if (!placed[i])
++               continue;
++
++            base = slots[i].tensor->address_range.offset;
++            slot_end = base + slots[i].reserved;
++            pick_end = offset + slots[pick].reserved;
++            if (offset >= slot_end || base >= pick_end)
++               continue;
++
++            if (!intervals_overlap(&slots[pick], &slots[i]))
++               continue;
++
++            offset = base + slots[i].reserved;
++            moved = true;
++         }
++      }
++
++      assert(offset % THAMES_L2_SLOT_ALIGN == 0);
++      slots[pick].tensor->address_range.offset = offset;
++      subgraph->io_size = MAX2(subgraph->io_size, offset + slots[pick].reserved);
++      placed[pick] = true;
++   }
++
++   free(slots);
++   free(placed);
++}
++
++static void
++place_host_edge_slots(struct thames_subgraph *subgraph)
++{
++   assert(subgraph->io_size % THAMES_L2_SLOT_ALIGN == 0);
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      if (!thames_tensor_is_host_edge(subgraph, tensor))
++         continue;
++
++      tensor->address_range.offset = subgraph->io_size;
++      subgraph->io_size += calc_slot_reserved(tensor, 0);
++   }
++}
++
++static unsigned
++calc_arena_size(const struct thames_subgraph *subgraph)
++{
++   return thames_subgraph_get_core_info(subgraph)->l2_size - THAMES_LOAD_OVERREAD;
++}
++
++static bool
++slot_fits_in_arena(unsigned arena_size, unsigned offset, unsigned reserved)
++{
++   return offset + reserved <= THAMES_L2_ARENA + arena_size;
++}
++
++static unsigned
++calc_two_largest_slots(const struct thames_subgraph *subgraph)
++{
++   unsigned largest = 0;
++   unsigned second = 0;
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      unsigned reserved = calc_slot_reserved(tensor, 0);
++
++      if (reserved > largest) {
++         second = largest;
++         largest = reserved;
++      } else if (reserved > second) {
++         second = reserved;
++      }
++   }
++
++   return largest + second;
++}
++
++static unsigned
++place_scratch_in_l2(struct thames_subgraph *subgraph)
++{
++   const unsigned two_largest = calc_two_largest_slots(subgraph);
++   const unsigned l2_needed = subgraph->scratch.size + two_largest;
++
++   if (subgraph->scratch.size && l2_needed <= calc_arena_size(subgraph)) {
++      unsigned scratch_end;
++
++      subgraph->scratch.region = THAMES_REGION_L2;
++      subgraph->scratch.offset = THAMES_L2_ARENA;
++      scratch_end = thames_address_range_get_end(&subgraph->scratch);
++      return ALIGN_POT(scratch_end, THAMES_L2_SLOT_ALIGN);
++   }
++
++   return THAMES_L2_ARENA;
++}
++
++static void
++place_slot_rounds(struct slot_interval *slots, bool *considered,
++                  unsigned count, unsigned base, unsigned arena_size)
++{
++   unsigned i;
++
++   for (unsigned round = 0; round < count; round++) {
++      unsigned pick = count;
++      unsigned offset = base;
++      bool moved = true;
++
++      for (i = 0; i < count; i++) {
++         const unsigned first_use = slots[i].first_use;
++         const bool take = pick == count || first_use < slots[pick].first_use;
++
++         if (!considered[i] && take)
++            pick = i;
++      }
++
++      if (pick == count)
++         break;
++
++      considered[pick] = true;
++
++      while (moved) {
++         moved = false;
++
++         for (i = 0; i < count; i++) {
++            const unsigned other = slots[i].address_range->offset;
++            const unsigned other_end = other + slots[i].reserved;
++            const unsigned pick_end = offset + slots[pick].reserved;
++
++            if (!thames_address_range_is_in_l2(slots[i].address_range))
++               continue;
++
++            if (offset >= other_end || other >= pick_end)
++               continue;
++
++            if (!intervals_overlap(&slots[pick], &slots[i]))
++               continue;
++
++            offset = other_end;
++            moved = true;
++         }
++      }
++
++      if (!slot_fits_in_arena(arena_size, offset, slots[pick].reserved)) {
++         DBG("a %u-byte slot first used by operation %u does not fit the arena; "
++             "spilling to DDR\n",
++             slots[pick].reserved, slots[pick].first_use);
++         continue;
++      }
++
++      assert(offset % THAMES_L2_SLOT_ALIGN == 0);
++      slots[pick].address_range->region = THAMES_REGION_L2;
++      slots[pick].address_range->offset = offset;
++   }
++}
++
++static void
++init_tensor_address_ranges(struct thames_subgraph *subgraph)
++{
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      tensor->address_range.region = THAMES_REGION_IO;
++      tensor->address_range.size = thames_tensor_get_image_size(tensor);
++   }
++}
++
++static void
++place_resident_slots(struct thames_subgraph *subgraph)
++{
++   const unsigned tensors =
++      util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor);
++   const unsigned operations =
++      util_dynarray_num_elements(&subgraph->operations, struct thames_operation);
++   const unsigned capacity = tensors + 2u * operations;
++   const unsigned arena_size = calc_arena_size(subgraph);
++   struct slot_interval *slots;
++   bool *considered;
++   unsigned count = tensors;
++   unsigned i = 0;
++   unsigned base;
++
++   init_tensor_address_ranges(subgraph);
++   base = place_scratch_in_l2(subgraph);
++
++   slots = calloc(capacity, sizeof(*slots));
++   considered = calloc(capacity, sizeof(*considered));
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      slots[i].tensor = tensor;
++      slots[i].address_range = &tensor->address_range;
++      slots[i].reserved = calc_slot_reserved(tensor, 0);
++      i++;
++   }
++
++   build_slot_intervals(subgraph, slots, tensors);
++
++   for (i = 0; i < tensors; i++)
++      considered[i] =
++         thames_tensor_is_host_edge(subgraph, slots[i].tensor);
++
++   place_slot_rounds(slots, considered, count, base, arena_size);
++
++   free(slots);
++   free(considered);
++}
++
++static const char *
++get_region_name(const struct thames_address_range *address_range)
++{
++   switch (address_range->region) {
++   case THAMES_REGION_CONSTANTS:
++      return "constants";
++   case THAMES_REGION_IO:
++      return "DDR";
++   case THAMES_REGION_L2:
++      return "L2";
++   }
++
++   UNREACHABLE("an address range in no region");
++}
++
++static void
++debug_dump_address_range(const struct thames_subgraph *subgraph)
++{
++   const unsigned count =
++      util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor);
++   struct slot_interval *slots = calloc(count, sizeof(*slots));
++   unsigned i = 0;
++
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor)
++      slots[i++].tensor = tensor;
++
++   build_slot_intervals(subgraph, slots, count);
++
++   for (i = 0; i < count; i++) {
++      const struct thames_tensor *tensor = slots[i].tensor;
++      const char *memory_name = get_region_name(&tensor->address_range);
++
++      DBG("tensor %u io_size %u ops %u-%u offset %u %s\n", tensor->index,
++          tensor->address_range.size, slots[i].first_use, slots[i].last_use, tensor->address_range.offset,
++          memory_name);
++   }
++
++   if (subgraph->scratch.size) {
++      const char *memory_name = get_region_name(&subgraph->scratch);
++
++      DBG("scratch %u bytes offset %u %s\n", subgraph->scratch.size,
++          subgraph->scratch.offset, memory_name);
++   }
++
++   free(slots);
++}
++
++void
++thames_arena_place_tensors(struct thames_subgraph *subgraph)
++{
++   if (!util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor))
++      return;
++
++   place_resident_slots(subgraph);
++
++   place_shared_slots(subgraph);
++   place_host_edge_slots(subgraph);
++
++   DBG("io: activations %u bytes\n", subgraph->io_size);
++
++   subgraph->io_size += THAMES_LOAD_OVERREAD;
++
++   if (subgraph->scratch.size && !thames_address_range_is_in_l2(&subgraph->scratch)) {
++      subgraph->scratch.region = THAMES_REGION_IO;
++      subgraph->scratch.offset = ALIGN_POT(subgraph->io_size, THAMES_L2_LINE);
++      subgraph->io_size = thames_address_range_get_end(&subgraph->scratch);
++   }
++
++   if (DBG_ENABLED(THAMES_DBG_MSGS))
++      debug_dump_address_range(subgraph);
++}
+diff --git a/src/gallium/drivers/thames/thames_arena.h b/src/gallium/drivers/thames/thames_arena.h
+new file mode 100644
+index 0000000..56a3dd5
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_arena.h
+@@ -0,0 +1,13 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_ARENA_H
++#define THAMES_ARENA_H
++
++#include "thames_ml.h"
++
++void thames_arena_place_tensors(struct thames_subgraph *subgraph);
++
++#endif /* THAMES_ARENA_H */
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index 58357a2..8ef5143 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -337,6 +337,7 @@ static const struct thames_core_info thames_core_infos[] = {
+    {
+       .hardware_id = DRM_THAMES_HW_J722S_C7524,
+       .device_id = "thames-j722s",
++      .l2_size = 2u * 1024u * 1024u,
+    },
+ };
+ 
+@@ -376,6 +377,8 @@ thames_ml_device_init(struct thames_ml_device *device,
+ {
+    struct pipe_ml_device *ml_device = &device->base;
+ 
++   device->core_info = core_info;
++
+    ml_device->id = core_info->device_id;
+    ml_device->ml_operation_supported = thames_ml_operation_supported;
+    ml_device->ml_subgraph_create = thames_ml_subgraph_create;
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index 7287f9b..c1785f3 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -36,12 +36,15 @@ struct renderonly;
+ struct thames_core_info {
+    enum drm_thames_hardware_id hardware_id;
+    const char *device_id;
++
++   unsigned l2_size;
+ };
+ 
+ struct thames_ml_device {
+    struct pipe_ml_device base;
+ 
+    struct drm_thames_caps caps;
++   const struct thames_core_info *core_info;
+ };
+ 
+ static inline struct thames_ml_device *
+diff --git a/src/gallium/drivers/thames/thames_l2.h b/src/gallium/drivers/thames/thames_l2.h
+new file mode 100644
+index 0000000..87dae9d
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_l2.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_L2_H
++#define THAMES_L2_H
++
++#include "thames_device.h"
++
++#define THAMES_L2_SLOT_ALIGN THAMES_VECTOR_SIZE
++#define THAMES_LOAD_OVERREAD THAMES_VECTOR_SIZE
++
++#define THAMES_L2_ARENA 0u
++
++#define THAMES_L2_LINE 64u
++
++#endif /* THAMES_L2_H */
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 70face5..1f89456 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "thames_l2.h"
+ #include "thames_ml.h"
+ 
+ struct thames_tensor *
+@@ -16,6 +17,71 @@ thames_find_tensor(struct thames_subgraph *subgraph, unsigned index)
+    return NULL;
+ }
+ 
++unsigned
++thames_calc_channel_pitch(unsigned footprint)
++{
++   unsigned lines;
++
++   if (footprint <= THAMES_L2_LINE)
++      return footprint;
++
++   lines = (footprint + THAMES_L2_LINE - 1u) / THAMES_L2_LINE;
++   if (lines % 2u == 0u)
++      lines++;
++
++   return THAMES_L2_LINE * lines;
++}
++
++unsigned
++thames_tensor_get_row_pitch(const struct thames_tensor *tensor)
++{
++   if (tensor->layout == THAMES_LAYOUT_NCHW)
++      return tensor->shape.width;
++
++   return tensor->shape.width * tensor->shape.channels;
++}
++
++unsigned
++thames_tensor_get_plane_stride(const struct thames_tensor *tensor)
++{
++   if (tensor->layout == THAMES_LAYOUT_NCHW) {
++      const unsigned plane_area = tensor->shape.height * tensor->shape.width;
++
++      return thames_calc_channel_pitch(plane_area);
++   }
++
++   return 0;
++}
++
++unsigned
++thames_tensor_get_image_size(const struct thames_tensor *tensor)
++{
++   if (tensor->layout == THAMES_LAYOUT_NCHW)
++      return tensor->shape.channels * thames_tensor_get_plane_stride(tensor);
++
++   return tensor->shape.height * thames_tensor_get_row_pitch(tensor);
++}
++
++static bool
++tensor_is_produced(const struct thames_subgraph *subgraph, unsigned index)
++{
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation,
++                          operation)
++      if (operation->output_idx == index)
++         return true;
++
++   return false;
++}
++
++bool
++thames_tensor_is_host_edge(const struct thames_subgraph *subgraph,
++                           const struct thames_tensor *tensor)
++{
++   const bool produced = tensor_is_produced(subgraph, tensor->index);
++
++   return tensor->is_external_output || !produced;
++}
++
+ bool
+ thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                               const struct pipe_ml_operation *operation)
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index 56c01d3..99279f9 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -12,12 +12,37 @@
+ #include "thames_operation.h"
+ 
+ struct thames_subgraph {
++   struct pipe_ml_subgraph base;
++
++   struct util_dynarray operations;
++
+    struct util_dynarray tensors;
++
++   unsigned io_size;
++
++   struct thames_address_range scratch;
+ };
+ 
++static inline const struct thames_core_info *
++thames_subgraph_get_core_info(const struct thames_subgraph *subgraph)
++{
++   return thames_ml_device(subgraph->base.device)->core_info;
++}
++
+ struct thames_tensor *thames_find_tensor(struct thames_subgraph *subgraph,
+                                          unsigned index);
+ 
++unsigned thames_calc_channel_pitch(unsigned footprint);
++
++unsigned thames_tensor_get_row_pitch(const struct thames_tensor *tensor);
++
++unsigned thames_tensor_get_plane_stride(const struct thames_tensor *tensor);
++
++unsigned thames_tensor_get_image_size(const struct thames_tensor *tensor);
++
++bool thames_tensor_is_host_edge(const struct thames_subgraph *subgraph,
++                                const struct thames_tensor *tensor);
++
+ bool thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                                    const struct pipe_ml_operation *operation);
+ 
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 25ee1ff..18a097d 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -13,6 +13,30 @@ enum thames_layout {
+    THAMES_LAYOUT_NCHW,
+ };
+ 
++enum thames_region {
++   THAMES_REGION_CONSTANTS,
++   THAMES_REGION_IO,
++   THAMES_REGION_L2,
++};
++
++struct thames_address_range {
++   enum thames_region region;
++   unsigned offset;
++   unsigned size;
++};
++
++static inline bool
++thames_address_range_is_in_l2(const struct thames_address_range *address_range)
++{
++   return address_range->region == THAMES_REGION_L2;
++}
++
++static inline unsigned
++thames_address_range_get_end(const struct thames_address_range *address_range)
++{
++   return address_range->offset + address_range->size;
++}
++
+ struct thames_shape {
+    unsigned height;
+    unsigned width;
+@@ -22,6 +46,8 @@ struct thames_shape {
+ struct thames_tensor {
+    unsigned index;
+ 
++   struct thames_address_range address_range;
++
+    struct thames_shape shape;
+ 
+    enum thames_layout layout;
+@@ -32,4 +58,12 @@ struct thames_tensor {
+    bool is_external_output;
+ };
+ 
++#define THAMES_MAX_INPUTS 2u
++
++struct thames_operation {
++   unsigned input_idx[THAMES_MAX_INPUTS];
++   unsigned input_count;
++   unsigned output_idx;
++};
++
+ #endif /* THAMES_OPERATION_H */
+-- 
+2.55.0
+

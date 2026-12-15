@@ -1,0 +1,225 @@
+From cb714488cac8a3d87191efee4b5bba1ecd9ad4f8 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 39/59] thames: Fill SE/SA/MMA configs for strided dense
+ convolutions
+
+The strided walk needs its own SA generator because of its chunks being
+rows instead of pixels. This means as well that it needs its own weight
+and activation SE templates, and one more SA generator for the
+coefficients.
+
+The MMA config remains the same as for the other walks.
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_conv_config.c       | 186 +++++++++++++++++-
+ 1 file changed, 181 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index fc38f09..a0a9054 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -336,6 +336,175 @@ build_conv_tile_templates(struct thames_subgraph *subgraph,
+    build_tile_write_template((__SA_TEMPLATE_v1 *)data, operation, blocks);
+ }
+ 
++static void
++build_strided_weights_template(__SE_TEMPLATE_v2 *template,
++                               const struct thames_conv *conv, unsigned rows,
++                               unsigned blocks)
++{
++   template->ICNT0 = MIN2(conv->taps, THAMES_CONV_MMA_VECTOR);
++   template->ICNT1 = THAMES_CONV_BANK_ROWS;
++   template->DIM1 = conv->panel_pitch;
++   template->ICNT2 = conv->input_banks;
++   template->DIM2 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT3 = blocks;
++   template->ICNT4 = rows;
++
++   template->DECDIM1 = __SE_DECDIM_DIM2;
++   template->DECDIM1SD = __SE_DECDIMSD_DIM0;
++   template->DECDIM1_WIDTH = conv->taps;
++   template->DECDIM2 = __SE_DECDIM_DIM1;
++   template->DECDIM2SD = __SE_DECDIMSD_DIM0;
++   template->DECDIM2_WIDTH = THAMES_CONV_BANK_ROWS * conv->panel_pitch;
++
++   template->ELETYPE = __SE_ELETYPE_8BIT;
++   template->VECLEN = __SE_VECLEN_32ELEMS;
++   template->DIMFMT = __SE_DIMFMT_5D;
++   template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
++}
++
++static void
++build_strided_activations_template(__SE_TEMPLATE_v2 *template,
++                                   const struct thames_operation *operation,
++                                   const struct thames_tensor *input,
++                                   unsigned rows, unsigned blocks,
++                                   unsigned chunk_reach)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned tail = conv->input_banks * THAMES_CONV_BANK_ROWS - conv->taps;
++   const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++
++   assert(conv->window.stride_width == 2u);
++
++   template->ICNT0 = THAMES_CONV_MMA_VECTOR * conv->window.stride_width;
++   template->DECIM = __SE_DECIM_2;
++   template->ICNT1 = conv->window.width;
++   template->DIM1 = 1;
++   template->ICNT2 = conv->window.height;
++   template->DIM2 = row_pitch;
++   template->ICNT3 = operation->ifm.channels;
++   template->DIM3 = conv->tile_pitch;
++   template->ICNT4 = blocks;
++   template->DIM4 = THAMES_CONV_MMA_VECTOR * conv->window.stride_width;
++   template->ICNT5 = rows;
++   template->DIM5 = row_pitch * conv->window.stride_height;
++
++   template->DECDIM1 = __SE_DECDIM_DIM4;
++   template->DECDIM1SD = __SE_DECDIMSD_DIM1;
++   template->DECDIM1_WIDTH = row_pitch;
++   template->DECDIM2 = __SE_DECDIM_DIM5;
++   template->DECDIM2SD = __SE_DECDIMSD_DIM2;
++   template->DECDIM2_WIDTH = chunk_reach;
++
++   if (tail) {
++      template->LEZR = __SE_LEZR_ICNT3;
++      template->LEZR_CNT = tail;
++   }
++
++   template->ELETYPE = __SE_ELETYPE_8BIT;
++   template->VECLEN = __SE_VECLEN_32ELEMS;
++   template->PROMOTE = __SE_PROMOTE_OFF;
++
++   template->FILLVAL = __SE_FILLVAL_USER;
++
++   template->DIMFMT = __SE_DIMFMT_6D;
++   template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
++}
++
++static void
++build_strided_store_template(__SA_TEMPLATE_v1 *template,
++                             const struct thames_conv *conv,
++                             const struct thames_tensor *output, unsigned rows,
++                             unsigned blocks)
++{
++   const unsigned plane_stride = thames_tensor_get_plane_stride(output);
++   const unsigned output_width = output->shape.width;
++
++   template->ICNT0 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT1 = THAMES_CONV_BANK_ROWS;
++   template->DIM1 = plane_stride;
++   template->ICNT2 = conv->input_banks;
++   template->DIM2 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT3 = blocks;
++   template->DIM3 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT4 = rows;
++   template->DIM4 = output_width;
++   template->ICNT5 = 1;
++   template->DIM5 = plane_stride * THAMES_CONV_BANK_ROWS;
++
++   if (conv->input_banks > 1u) {
++      template->DECDIM1 = __SA_DECDIM_DIM2;
++      template->DECDIM1SD = __SA_DECDIMSD_DIM0;
++      template->DECDIM1_WIDTH = (conv->input_banks - 1u) * THAMES_CONV_BANK_ROWS;
++      template->INV_DD1 = __SA_INV_DD_ON;
++   }
++
++   template->DECDIM2 = __SA_DECDIM_DIM3;
++   template->DECDIM2SD = __SA_DECDIMSD_DIM0;
++   template->DECDIM2_WIDTH = output_width;
++   template->DECDIM3 = __SA_DECDIM_DIM5;
++   template->DECDIM3SD = __SA_DECDIMSD_DIM1;
++   template->DECDIM3_WIDTH = plane_stride * THAMES_CONV_BANK_ROWS;
++
++   template->VECLEN = __SA_VECLEN_32ELEMS;
++   template->DIMFMT = __SA_DIMFMT_6D;
++}
++
++static unsigned
++conv_calc_strided_chunk_reach(const struct thames_operation *operation,
++                              const struct thames_tensor *input,
++                              enum conv_chunk_kind kind)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++   const unsigned bottom_reach = conv->window.height - 1u;
++
++   if (conv->remainder_rows == 0u)
++      return row_pitch * input->shape.height;
++
++   if (kind == CONV_CHUNK_REMAINDER)
++      return conv->remainder_rows * conv->window.stride_height * row_pitch;
++
++   return (conv->chunk_rows * conv->window.stride_height + bottom_reach) * row_pitch;
++}
++
++static void
++build_strided_chunk_configs(struct thames_subgraph *subgraph,
++                            const struct thames_operation *operation,
++                            struct conv_chunk *chunk,
++                            const struct thames_tensor *input,
++                            const struct thames_tensor *output,
++                            enum conv_chunk_kind kind)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned output_blocks = DIV_ROUND_UP(output->shape.width, THAMES_CONV_MMA_VECTOR);
++   const unsigned chunk_reach = conv_calc_strided_chunk_reach(operation, input, kind);
++   const unsigned chunk_blocks = DIV_ROUND_UP(chunk_reach, THAMES_CONV_MMA_VECTOR);
++   struct conv_configs *configs;
++   unsigned rows;
++
++   if (kind == CONV_CHUNK_REMAINDER)
++      rows = conv->remainder_rows;
++   else
++      rows = conv->chunk_rows;
++
++   build_chunk_body(chunk, operation, output_blocks * rows, 1u);
++   chunk->tile_vectors = conv_count_tile_planes(operation) * chunk_blocks;
++   chunk->fill = (unsigned)(uint8_t)input->zero_point;
++
++   configs = alloc_conv_configs(subgraph, chunk);
++
++   build_strided_weights_template(&configs->weights_template, conv, rows, output_blocks);
++   build_strided_activations_template(&configs->activations_template, operation, input, rows, output_blocks, chunk_reach);
++   build_strided_store_template(&configs->store_template, conv, output, rows, output_blocks);
++
++   build_table_template(&configs->bias_table_template, conv, 1u, THAMES_CONV_BANK_ROWS, CONV_BIAS_ROW, __SA_VECLEN_8ELEMS);
++   build_table_template(&configs->scale_table_template, conv, 1u, THAMES_CONV_BANK_ROWS, THAMES_CONV_BANK_ROWS, __SA_VECLEN_32ELEMS);
++
++   build_mma_config(&configs->mma_config, conv);
++
++   build_conv_tile_templates(subgraph, operation, chunk, input, chunk_blocks);
++}
++
+ static void
+ build_chunk_configs(struct thames_subgraph *subgraph,
+                     const struct thames_operation *operation,
+@@ -385,11 +554,18 @@ thames_conv_build_configs(struct thames_subgraph *subgraph,
+    struct conv_chunk *remainder = &chunks[CONV_CHUNK_REMAINDER];
+    ASSERTED const unsigned plane_pixels = output->shape.height * output->shape.width;
+ 
+-   if (conv->walk == CONV_WALK_POINTWISE)
+-      assert(plane_pixels <= THAMES_CONV_BLOCK_PIXELS || plane_pixels >= 2u * THAMES_CONV_BLOCK_PIXELS);
++   if (conv->walk == CONV_WALK_STRIDED) {
++      build_strided_chunk_configs(subgraph, operation, full, input, output, CONV_CHUNK_FULL);
+ 
+-   build_chunk_configs(subgraph, operation, full, input, output, conv->chunk_pixels);
++      if (conv->remainder_rows)
++         build_strided_chunk_configs(subgraph, operation, remainder, input, output, CONV_CHUNK_REMAINDER);
++   } else {
++      if (conv->walk == CONV_WALK_POINTWISE)
++         assert(plane_pixels <= THAMES_CONV_BLOCK_PIXELS || plane_pixels >= 2u * THAMES_CONV_BLOCK_PIXELS);
++
++      build_chunk_configs(subgraph, operation, full, input, output, conv->chunk_pixels);
+ 
+-   if (conv->remainder_pixels)
+-      build_chunk_configs(subgraph, operation, remainder, input, output, conv->remainder_pixels);
++      if (conv->remainder_pixels)
++         build_chunk_configs(subgraph, operation, remainder, input, output, conv->remainder_pixels);
++   }
+ }
+-- 
+2.55.0
+

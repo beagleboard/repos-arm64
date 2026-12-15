@@ -1,0 +1,160 @@
+From 2fe83fe46a28a67b213ba920834571518e52af74 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 51/59] thames: Stage tiles in L2 SRAM if there is room
+
+Otherwise, spill to AUX.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/thames_arena.c | 53 +++++++++++++++++++++++
+ src/gallium/drivers/thames/thames_lower.c | 14 +++++-
+ src/gallium/drivers/thames/thames_ml.c    |  8 ++++
+ 3 files changed, 73 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+index ce382ee..03f91e2 100644
+--- a/src/gallium/drivers/thames/thames_arena.c
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -237,6 +237,16 @@ place_scratch_in_l2(struct thames_subgraph *subgraph)
+    return THAMES_L2_ARENA;
+ }
+ 
++static bool
++tile_fits_scratch(const struct thames_subgraph *subgraph,
++                  const struct thames_operation *operation)
++{
++   if (!thames_address_range_is_in_l2(&subgraph->scratch))
++      return false;
++
++   return operation->conv.tile.range.size <= subgraph->scratch.size;
++}
++
+ static bool
+ tile_fits_aux(const struct thames_subgraph *subgraph,
+               const struct thames_operation *operation)
+@@ -244,6 +254,35 @@ tile_fits_aux(const struct thames_subgraph *subgraph,
+    return operation->conv.tile.range.size <= thames_subgraph_get_core_info(subgraph)->l2_aux_size;
+ }
+ 
++static unsigned
++append_tile_intervals(struct thames_subgraph *subgraph,
++                      struct slot_interval *slots, unsigned count)
++{
++   unsigned at = 0;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type != THAMES_OPERATION_TYPE_CONV || !operation->conv.tile.range.size) {
++         at++;
++         continue;
++      }
++
++      if (tile_fits_scratch(subgraph, operation)) {
++         operation->conv.tile.range.region = subgraph->scratch.region;
++         operation->conv.tile.range.offset = subgraph->scratch.offset;
++      } else {
++         slots[count].address_range = &operation->conv.tile.range;
++         slots[count].first_use = at;
++         slots[count].last_use = at;
++         slots[count].reserved =
++            ALIGN_POT(operation->conv.tile.range.size, THAMES_L2_SLOT_ALIGN);
++         count++;
++      }
++      at++;
++   }
++
++   return count;
++}
++
+ static void
+ place_slot_rounds(struct slot_interval *slots, bool *considered,
+                   unsigned count, unsigned base, unsigned arena_size)
+@@ -348,6 +387,9 @@ place_resident_slots(struct thames_subgraph *subgraph)
+ 
+    place_slot_rounds(slots, considered, count, base, arena_size);
+ 
++   count = append_tile_intervals(subgraph, slots, count);
++   place_slot_rounds(slots, considered, count, base, arena_size);
++
+    free(slots);
+    free(considered);
+ }
+@@ -418,6 +460,17 @@ debug_dump_address_range(const struct thames_subgraph *subgraph)
+           subgraph->scratch.offset, memory_name);
+    }
+ 
++   i = 0;
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type == THAMES_OPERATION_TYPE_CONV && operation->conv.tile.range.size) {
++         const char *memory = get_region_name(&operation->conv.tile.range);
++
++         DBG("tile %u bytes op %u offset %u %s\n", operation->conv.tile.range.size,
++             i, operation->conv.tile.range.offset, memory);
++      }
++      i++;
++   }
++
+    free(slots);
+ }
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index f454746..05c3c1c 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -581,6 +581,16 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+    return true;
+ }
+ 
++static unsigned
++calc_tile_scratch_size(const struct thames_subgraph *subgraph,
++                       unsigned tile_demand)
++{
++   if (tile_demand <= thames_subgraph_get_core_info(subgraph)->l2_aux_size)
++      return 0;
++
++   return tile_demand;
++}
++
+ static void
+ lower_conv(struct thames_subgraph *subgraph,
+            const struct pipe_ml_operation *poperation, unsigned out)
+@@ -623,7 +633,7 @@ lower_conv(struct thames_subgraph *subgraph,
+    tile_fits = thames_conv_schedule(core_info, &operation, input, output);
+    assert(tile_fits);
+ 
+-   operation.scratch_size = conv->tile.range.size;
++   operation.scratch_size = calc_tile_scratch_size(subgraph, conv->tile.range.size);
+ 
+    thames_conv_build_coefs(subgraph, &operation, input, output);
+    conv->panel.range.region = THAMES_REGION_CONSTANTS;
+@@ -671,7 +681,7 @@ lower_dw(struct thames_subgraph *subgraph,
+    assert(tile_fits);
+    assert(operation.ofm.channels % conv->chunk_channels == 0u);
+ 
+-   operation.scratch_size = conv->tile.range.size;
++   operation.scratch_size = calc_tile_scratch_size(subgraph, conv->tile.range.size);
+ 
+    thames_dw_build_coefs(subgraph, &operation, input, output);
+    conv->panel.range.region = THAMES_REGION_CONSTANTS;
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index ef69aae..df757bf 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -162,6 +162,14 @@ calc_resident_bytes(const struct thames_subgraph *subgraph)
+       if (thames_address_range_is_in_l2(&tensor->address_range))
+          end = MAX2(end, thames_address_range_get_end(&tensor->address_range));
+ 
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type != THAMES_OPERATION_TYPE_CONV)
++         continue;
++
++      if (thames_address_range_is_in_l2(&operation->conv.tile.range))
++         end = MAX2(end, thames_address_range_get_end(&operation->conv.tile.range));
++   }
++
+    if (thames_address_range_is_in_l2(&subgraph->scratch))
+       end = MAX2(end, thames_address_range_get_end(&subgraph->scratch));
+ 
+-- 
+2.55.0
+

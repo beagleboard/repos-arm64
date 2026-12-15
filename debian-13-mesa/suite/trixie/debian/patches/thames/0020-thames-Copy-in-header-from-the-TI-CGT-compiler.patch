@@ -1,0 +1,732 @@
+From d0db405c95aaef4acb018b3c4ad195bcf33c79b1 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 20/59] thames: Copy in header from the TI CGT compiler
+
+We take the structs that define the on-silicon format of the templates
+for the Stream Engine (SE) and the Stream Address Generator (SA).
+
+These will be used by upcoming kernels.
+
+License is BSD-3 clause. We don't vendor the whole header in because
+some parts of it aren't valid for GCC or Clang.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/codegen/c7x_strm.h | 704 ++++++++++++++++++
+ 1 file changed, 704 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/c7x_strm.h
+
+diff --git a/src/gallium/drivers/thames/codegen/c7x_strm.h b/src/gallium/drivers/thames/codegen/c7x_strm.h
+new file mode 100644
+index 0000000..8beb001
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/c7x_strm.h
+@@ -0,0 +1,704 @@
++/*****************************************************************************/
++/*  C7X_STRM.H                                                               */
++/*                                                                           */
++/* Copyright (c) 2017 Texas Instruments Incorporated                         */
++/* http://www.ti.com/                                                        */
++/*                                                                           */
++/*  Redistribution and  use in source  and binary forms, with  or without    */
++/*  modification,  are permitted provided  that the  following conditions    */
++/*  are met:                                                                 */
++/*                                                                           */
++/*     Redistributions  of source  code must  retain the  above copyright    */
++/*     notice, this list of conditions and the following disclaimer.         */
++/*                                                                           */
++/*     Redistributions in binary form  must reproduce the above copyright    */
++/*     notice, this  list of conditions  and the following  disclaimer in    */
++/*     the  documentation  and/or   other  materials  provided  with  the    */
++/*     distribution.                                                         */
++/*                                                                           */
++/*     Neither the  name of Texas Instruments Incorporated  nor the names    */
++/*     of its  contributors may  be used to  endorse or  promote products    */
++/*     derived  from   this  software  without   specific  prior  written    */
++/*     permission.                                                           */
++/*                                                                           */
++/*  THIS SOFTWARE  IS PROVIDED BY THE COPYRIGHT  HOLDERS AND CONTRIBUTORS    */
++/*  "AS IS"  AND ANY  EXPRESS OR IMPLIED  WARRANTIES, INCLUDING,  BUT NOT    */
++/*  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR    */
++/*  A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT    */
++/*  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,    */
++/*  SPECIAL,  EXEMPLARY,  OR CONSEQUENTIAL  DAMAGES  (INCLUDING, BUT  NOT    */
++/*  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,    */
++/*  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY    */
++/*  THEORY OF  LIABILITY, WHETHER IN CONTRACT, STRICT  LIABILITY, OR TORT    */
++/*  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE    */
++/*  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.     */
++/*                                                                           */
++/*****************************************************************************/
++
++/* SPDX-License-Identifier: BSD-3-Clause */
++
++/*
++ * Extracted from the C7000 code generation tools' c7x_strm.h (5.0.0.LTS) for
++ * the C7524 target.  The original opens with an #error that refuses inclusion
++ * outside c7x.h and reaches for two more of the toolchain's headers, so only
++ * what the driver builds a Streaming Engine or Stream Address Generator image
++ * from is reproduced: TI's feature ladder, the enumerations the four
++ * reproduced templates name, and the little-endian __SE_TEMPLATE_v1,
++ * __SE_TEMPLATE_v2, __SE_TEMPLATE_v3 and __SA_TEMPLATE_v1.
++ * Its text is unchanged, comments included, so some of them point at material
++ * that stayed behind.
++ *
++ * What is not TI's: the SPDX line above, this notice, the include guard, and
++ * the macros the compiler would otherwise predefine.  What is dropped: the
++ * parent-header guard and the two includes beside it, each template's
++ * big-endian arm, and the enumerations no reproduced template names.
++ */
++
++#ifndef C7X_STRM_H
++#define C7X_STRM_H
++
++#include <stdint.h>
++
++/* What --silicon_version=7524 predefines, of what the extract reads. */
++#define __C7524__ 1
++#define __C7X_VEC_SIZE_BYTES__ 32
++
++/******************************************************************************/
++/* SE/SA Feature Support                                                      */
++/******************************************************************************/
++#if defined(__C7100__)
++  #define __SE_FEAT_TEMPLATE_V1 1
++#elif defined(__C7120__)
++  #define __SE_FEAT_TEMPLATE_V1 1
++  #define __SE_FEAT_TEMPLATE_V2 1
++  #define __SE_FEAT_TEMPLATE_V3 1
++  #define __SE_FEAT_NONZERO_FILLVAL 1
++#elif defined(__C7504__) || defined(__C7524__)
++  #define __SE_FEAT_TEMPLATE_V1 1
++  #define __SE_FEAT_TEMPLATE_V2 1
++  #define __SE_FEAT_TEMPLATE_V3 1
++  #define __SE_FEAT_NONZERO_FILLVAL 1
++  #define __SE_FEAT_SUB_ELEM_EXPANSION 1
++  #define __SE_FEAT_FLOAT 1
++  #define __SE_FEAT_SPARSITY 1
++#else
++  #error "Unknown SE/SA feature configuration"
++#endif
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine element type options.                                     */
++/* Use the below enumeration to indicate the element type of data read via    */
++/* streaming engine.                                                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_ELETYPE
++{
++    __SE_ELETYPE_8BIT = 0,
++    __SE_ELETYPE_16BIT = 1,
++    __SE_ELETYPE_32BIT = 2,
++    __SE_ELETYPE_64BIT = 3,
++    /* reserved = 4 */
++#if defined(__SE_FEAT_SUB_ELEM_EXPANSION)
++    __SE_ELETYPE_DUAL_4BIT = 5,
++    __SE_ELETYPE_QUAD_2BIT = 6,
++    __SE_ELETYPE_OCT_1BIT = 7,
++#endif /* __SE_FEAT_SUB_ELEM_EXPANSION */
++    __SE_ELETYPE_8BIT_CMPLX_NOSWAP = 8,
++    __SE_ELETYPE_16BIT_CMPLX_NOSWAP = 9,
++    __SE_ELETYPE_32BIT_CMPLX_NOSWAP = 10,
++    __SE_ELETYPE_64BIT_CMPLX_NOSWAP = 11,
++    __SE_ELETYPE_8BIT_CMPLX_SWAP = 12,
++    __SE_ELETYPE_16BIT_CMPLX_SWAP = 13,
++    __SE_ELETYPE_32BIT_CMPLX_SWAP = 14,
++    __SE_ELETYPE_64BIT_CMPLX_SWAP = 15,
++    __SE_ELETYPE_LAST = 15 /* Don't use directly. */
++} __SE_ELETYPE;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine promote options.                                          */
++/* Single power of 2 promotes are possible using below options.               */
++/* Additionally the promotes can be sign or zero extended.                    */
++/* Ex. If ELETYPE is 8bit the promoting it would result in 16 bit data.       */
++/*----------------------------------------------------------------------------*/
++/* When using __SE_FILLVAL_MIN or __SE_FILLVAL_MAX, specify __SE_PROMOTE_OFF  */
++/* to generate an unsigned min or max. Specify __SE_PROMOTE_OFF_SIGNED to     */
++/* generate a signed min or max. Otherwise, __SE_PROMOTE_OFF_SIGNED behaves   */
++/* identically to __SE_PROMOTE_OFF.                                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_PROMOTE
++{
++    __SE_PROMOTE_OFF = 0,
++    __SE_PROMOTE_2X_ZEROEXT = 1,
++    __SE_PROMOTE_4X_ZEROEXT = 2,
++    __SE_PROMOTE_8X_ZEROEXT = 3,
++#if defined(__SE_FEAT_NONZERO_FILLVAL)
++    __SE_PROMOTE_OFF_SIGNED = 4,
++#endif /* __SE_FEAT_NONZERO_FILLVAL */
++    __SE_PROMOTE_2X_SIGNEXT = 5,
++    __SE_PROMOTE_4X_SIGNEXT = 6,
++    __SE_PROMOTE_8X_SIGNEXT = 7,
++    __SE_PROMOTE_LAST = 7 /* Don't use directly. */
++} __SE_PROMOTE;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine vector lengths.                                           */
++/* Use the below enumeration to indicate the vector lengths in powers of two. */
++/* The vector lengths should be in multiples of ELETYPE.                      */
++/* Ex. If the vector length is __SE_VECLEN_4ELEMS and __SE_ELETYPE_16BIT then */
++/*     the data in the holding registers will contain 4 16 bit values for     */
++/*     each SE advance. The rest of the SB0, SB1 register will be zeroed out. */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_VECLEN
++{
++    __SE_VECLEN_1ELEM = 0,
++    __SE_VECLEN_2ELEMS = 1,
++    __SE_VECLEN_4ELEMS = 2,
++    __SE_VECLEN_8ELEMS = 3,
++    __SE_VECLEN_16ELEMS = 4,
++    __SE_VECLEN_32ELEMS = 5,
++    __SE_VECLEN_64ELEMS = 6,
++    /* reserved = 7 */
++    __SE_VECLEN_LAST = 7 /* Don't use directly. */
++} __SE_VECLEN;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine decimation flags.                                         */
++/* Use the below enumerations to indicate if the SE should decimate (only     */
++/* keep every nth element.)                                                   */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DECIM
++{
++    __SE_DECIM_OFF = 0,
++    __SE_DECIM_2 = 1,
++    __SE_DECIM_4 = 2,
++    /* reserved = 3 */
++    __SE_DECIM_LAST = 3 /* Don't use directly. */
++} __SE_DECIM;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine fillval options.                                          */
++/* Specifies the padding method for use with DECDIM, SPAD, LEZR, end of ICNT, */
++/* or end of stream. If VECLEN does not fill all lanes of data and GRPDUP is  */
++/* not enabled, the SE will only fill masked elements within VECLEN with      */
++/* non-zero data. Elements outside of VECLEN will still be filled with 0s.    */
++/*----------------------------------------------------------------------------*/
++/* When using __SE_FILLVAL_USER, the fill value must be set in the            */
++/* corresponding sideband ECR before opening the stream. The sideband ECRs    */
++/* are:                                                                       */
++/* - __ECR_SE0_SBND                                                           */
++/* - __ECR_SE1_SBND                                                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_FILLVAL
++{
++    __SE_FILLVAL_ZERO = 0,
++#if defined(__SE_FEAT_NONZERO_FILLVAL)
++    __SE_FILLVAL_USER = 1,
++    __SE_FILLVAL_MIN = 2,
++    __SE_FILLVAL_MAX = 3,
++#endif /* __SE_FEAT_NONZERO_FILLVAL */
++    __SE_FILLVAL_LAST = 3 /* Don't use directly. */
++} __SE_FILLVAL;
++
++/*----------------------------------------------------------------------------*/
++/* Template format selection for Streaming Engine                             */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DIMFMT
++{
++    __SE_DIMFMT_1D = 0,
++    __SE_DIMFMT_2D = 1,
++    __SE_DIMFMT_3D = 2,
++    __SE_DIMFMT_4D = 3,
++    __SE_DIMFMT_5D = 4,
++    __SE_DIMFMT_6D = 5,
++    /* reserved = 6 */
++    /* reserved = 7 */
++    __SE_DIMFMT_LAST = 7 /* Don't use directly. */
++} __SE_DIMFMT;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine Addressing Mode selection options.                        */
++/* Choose either linear addressing or use CBK0 or CBK0+CBK1+1                 */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_AM
++{
++    __SE_AM_LINEAR = 0,
++    __SE_AM_CIRC_CBK0 = 1,
++    __SE_AM_CIRC_CBK1 = 2,
++    /* reserved = 3 */
++    __SE_AM_LAST = 3 /* Don't use directly. */
++} __SE_AM;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine Data Strip Mining Decrement Dimension for innermost ICNT0 */
++/* In this mode, the current I0 count is NOT reloaded with ICNT0 when each    */
++/* dimension expires. Rather, when the selected DECDIM dimension is entered,  */
++/* the current I0 count is decremented by the value of VECLEN when in Linear  */
++/* Stream mode, or decremented by the GRANULE value when in Transpose Mode.   */
++/* The I0 count is only reloaded when the selected DECDIM dimension expires,  */
++/* or a dimension higher above it expires.                                    */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DECDIM
++{
++    __SE_DECDIM_DIM0 = 0,
++    __SE_DECDIM_DIM1 = 1,
++    __SE_DECDIM_DIM2 = 2,
++    __SE_DECDIM_DIM3 = 3,
++    __SE_DECDIM_DIM4 = 4,
++    __SE_DECDIM_DIM5 = 5,
++    /* reserved = 6 */
++    /* reserved = 7 */
++    __SE_DECDIM_LAST = 7 /* Don't use directly. */
++} __SE_DECDIM;
++
++#if defined(__SE_FEAT_TEMPLATE_V3)
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine SPAD Horizontal Block Dimension                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_SPAD_HORIZONTAL_BLOCK_DIM
++{
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM0 = 0,
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM1 = 1,
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM2 = 2,
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM3 = 3,
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM4 = 4,
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM5 = 5,
++    /* reserved = 6 */
++    /* reserved = 7 */
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM_LAST = 7 /* Don't use directly. */
++} __SE_SPAD_HORIZONTAL_BLOCK_DIM;
++#endif /* __SE_FEAT_TEMPLATE_V3 */
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine Secondary Data Strip Mining Decrement Dimension           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DECDIMSD
++{
++    __SE_DECDIMSD_DIM0 = 0,
++    __SE_DECDIMSD_DIM1 = 1,
++    __SE_DECDIMSD_DIM2 = 2,
++    __SE_DECDIMSD_DIM3 = 3,
++    __SE_DECDIMSD_LAST = 3 /* Don't use directly. */
++} __SE_DECDIMSD;
++
++#if defined(__SE_FEAT_TEMPLATE_V3)
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine SPAD Horizontal Pixel Dimension                           */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_SPAD_HORIZONTAL_PIXEL_DIM
++{
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM0 = 0,
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM1 = 1,
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM2 = 2,
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM3 = 3,
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM_LAST = 3 /* Don't use directly. */
++} __SE_SPAD_HORIZONTAL_PIXEL_DIM;
++#endif /* __SE_FEAT_TEMPLATE_V3 */
++
++/*----------------------------------------------------------------------------*/
++/* Selected Loop Dimension Count End, and Start Sending Zero-Padded Vectors   */
++/* to CPU.  The number of zero-padded vectors sent to CPU is defined by the   */
++/* LEZR_CNT field in the template.  Supported in Linear Stream Mode only.     */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_LEZR
++{
++    __SE_LEZR_OFF = 0,
++    __SE_LEZR_ICNT0 = 1,
++    __SE_LEZR_ICNT1 = 2,
++    __SE_LEZR_ICNT2 = 3,
++    __SE_LEZR_ICNT3 = 4,
++    __SE_LEZR_ICNT4 = 5,
++    __SE_LEZR_ICNT5 = 6,
++    /* reserved = 7 */
++    __SE_LEZR_LAST = 7 /* Don't use directly. */
++} __SE_LEZR;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine DECDIM field mode.                                        */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DECDIM2_MODE
++{
++    __SE_DECDIM2_MODE_NORMAL = 0,
++    __SE_DECDIM2_MODE_HORIZ_ZERO_PAD = 1,
++    __SE_DECDIM2_MODE_LAST = 1 /* Don't use directly. */
++} __SE_DECDIM2_MODE;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine floating point data mode.                                 */
++/* Enable to specify to the SE that the underlying data type is floating      */
++/* point rather than integer. This information is used for two operations:    */
++/* sub-element type promotion and non-zero fill values.                       */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_FLOAT
++{
++    __SE_FLOAT_OFF = 0,
++#if defined(__SE_FEAT_FLOAT)
++    __SE_FLOAT_ON = 1,
++#endif /* __SE_FEAT_FLOAT */
++    __SE_FLOAT_LAST = 1 /* Don't use directly. */
++} __SE_FLOAT;
++
++#if defined(__SE_FEAT_TEMPLATE_V2) || defined(__SE_FEAT_TEMPLATE_V3)
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine sparsity mode.                                            */
++/* Enable to specify to the SE that the input is compressed, sparse data.     */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_SPARSE_CFG
++{
++    __SE_SPARSE_CFG_NON_SPARSE = 0,
++#if defined(__SE_FEAT_SPARSITY)
++    __SE_SPARSE_CFG_SPARSE = 1,
++    __SE_SPARSE_CFG_SPARSE_DIM1 = 2,
++    __SE_SPARSE_CFG_SPARSE_DIM2 = 3,
++#endif /* __SE_FEAT_SPARSITY */
++    __SE_SPARSE_CFG_LAST = 3 /* Don't use directly. */
++} __SE_SPARSE_CFG;
++#endif /* __SE_FEAT_TEMPLATE_V2 || __SE_FEAT_TEMPLATE_V3 */
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine transpose granule sizes.                                  */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_TRANSPOSE
++{
++    __SE_TRANSPOSE_OFF = 0,
++    __SE_TRANSPOSE_8BIT = 1,
++    __SE_TRANSPOSE_16BIT = 2,
++    __SE_TRANSPOSE_32BIT = 3,
++    __SE_TRANSPOSE_64BIT = 4,
++    __SE_TRANSPOSE_128BIT = 5,
++    __SE_TRANSPOSE_256BIT = 6,
++    __SE_TRANSPOSE_LAST = 7 /* Don't use directly. */
++} __SE_TRANSPOSE;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine element duplication factors.                              */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_ELEDUP
++{
++    __SE_ELEDUP_OFF = 0,
++    __SE_ELEDUP_2X = 1,
++    __SE_ELEDUP_4X = 2,
++    __SE_ELEDUP_8X = 3,
++    __SE_ELEDUP_16X = 4,
++    __SE_ELEDUP_32X = 5,
++    __SE_ELEDUP_64X = 6,
++    __SE_ELEDUP_LAST = 7 /* Don't use directly. */
++} __SE_ELEDUP;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine group duplication options.                                */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_GRPDUP
++{
++    __SE_GRPDUP_OFF = 0,
++    __SE_GRPDUP_ON = 1,
++    __SE_GRPDUP_LAST = 1 /* Don't use directly. */
++} __SE_GRPDUP;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine direction options.                                        */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_DIR
++{
++    __SE_DIR_INC = 0,
++    __SE_DIR_DEC = 1,
++    __SE_DIR_LAST = 1 /* Don't use directly. */
++} __SE_DIR;
++
++/*----------------------------------------------------------------------------*/
++/* Streaming Engine template format.                                          */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SE_TEMPLATE_FMT
++{
++#if defined(__SE_FEAT_TEMPLATE_V1)
++    __SE_TEMPLATE_FMT_v1 = 0,
++#endif /* __SE_FEAT_TEMPLATE_V1 */
++#if defined(__SE_FEAT_TEMPLATE_V2)
++    __SE_TEMPLATE_FMT_v2 = 1,
++#endif /* __SE_FEAT_TEMPLATE_V2 */
++#if defined(__SE_FEAT_TEMPLATE_V3)
++    __SE_TEMPLATE_FMT_v3 = 1, /* Duplicate encoding */
++#endif /* __SE_FEAT_TEMPLATE_V3 */
++    /* reserved = 2 */
++    /* reserved = 3 */
++    /* reserved = 4 */
++    /* reserved = 5 */
++    /* reserved = 6 */
++    __SE_TEMPLATE_FMT_LAST = 7 /* Don't use directly. */
++} __SE_TEMPLATE_FMT;
++
++#if defined(__SE_FEAT_TEMPLATE_V1)
++/*----------------------------------------------------------------------------*/
++/* __SE_TEMPLATE_v1 struct for use with SE initialization via __SEnOPEN()     */
++/* intrinsics.                                                                */
++/*----------------------------------------------------------------------------*/
++typedef struct __attribute__((__packed__)) __SE_TEMPLATE_v1
++{
++    uint64_t ICNT0:32;
++    uint64_t ICNT1:32;
++    uint64_t ICNT2:32;
++    uint64_t ICNT3:32;
++    uint64_t ICNT4:32;
++    uint64_t ICNT5:32;
++    uint64_t DECDIM1_WIDTH:32;
++    uint64_t DECDIM2_WIDTH:32;
++    int64_t  DIM1:32;
++    int64_t  DIM2:32;
++    int64_t  DIM3:32;
++    int64_t  DIM4:32;
++    int64_t  DIM5:32;
++    uint64_t LEZR_CNT:8;
++    uint64_t _reserved1:24;
++    /* Flags */
++    __SE_ELETYPE ELETYPE:4;
++    __SE_TRANSPOSE TRANSPOSE:3;
++    uint64_t _reserved2:1;
++    __SE_PROMOTE PROMOTE:3;
++    __SE_FLOAT FLOAT:1;
++    __SE_VECLEN VECLEN:3;
++    uint64_t _reserved4:1;
++    __SE_ELEDUP ELEDUP:3;
++    __SE_GRPDUP GRPDUP:1;
++    __SE_DECIM DECIM:2;
++    __SE_FILLVAL FILLVAL:2;
++    __SE_DIMFMT DIMFMT:3;
++    __SE_DIR DIR:1;
++    uint64_t CBK0:4;
++    uint64_t CBK1:4;
++    __SE_AM AM0:2;
++    __SE_AM AM1:2;
++    __SE_AM AM2:2;
++    __SE_AM AM3:2;
++    __SE_AM AM4:2;
++    __SE_AM AM5:2;
++    __SE_DECDIM DECDIM1:3;
++    __SE_DECDIMSD DECDIM1SD:2;
++    __SE_DECDIM DECDIM2:3;
++    __SE_DECDIMSD DECDIM2SD:2;
++    __SE_LEZR LEZR:3;
++    __SE_TEMPLATE_FMT TEMPLATE_FMT:3;
++} __SE_TEMPLATE_v1;
++#endif /* __SE_FEAT_TEMPLATE_V1 */
++
++#if defined(__SE_FEAT_TEMPLATE_V2)
++/*----------------------------------------------------------------------------*/
++/* __SE_TEMPLATE_v2 struct for use with SE initialization via __SEnOPEN()     */
++/* intrinsics.                                                                */
++/*----------------------------------------------------------------------------*/
++typedef struct __attribute__((__packed__)) __SE_TEMPLATE_v2
++{
++    uint64_t ICNT0:16;
++    uint64_t SPAD_PAD_WIDTH:16;
++    uint64_t ICNT1:16;
++    uint64_t INVERSE_DECDIM1_WIDTH:16;
++    uint64_t ICNT2:16;
++    uint64_t INVERSE_DECDIM2_WIDTH:16;
++    uint64_t ICNT3:32;
++    uint64_t ICNT4:32;
++    uint64_t ICNT5:32;
++    uint64_t DECDIM1_WIDTH:32;
++    uint64_t DECDIM2_WIDTH:32;
++    int64_t  DIM1:32;
++    int64_t  DIM2:32;
++    int64_t  DIM3:32;
++    int64_t  DIM4:32;
++    int64_t  DIM5:32;
++    uint64_t LEZR_CNT:8;
++    uint64_t _reserved1:24;
++    /* Flags */
++    __SE_ELETYPE ELETYPE:4;
++    __SE_SPARSE_CFG SPARSE_CFG:2;
++    uint64_t _reserved2:2;
++    __SE_PROMOTE PROMOTE:3;
++    __SE_FLOAT FLOAT:1;
++    __SE_VECLEN VECLEN:3;
++    uint64_t _reserved4:1;
++    uint64_t _reserved5:4;
++    __SE_DECIM DECIM:2;
++    __SE_FILLVAL FILLVAL:2;
++    __SE_DIMFMT DIMFMT:3;
++    __SE_DECDIM2_MODE DECDIM2_MODE:1;
++    uint64_t CBK0:4;
++    uint64_t CBK1:4;
++    __SE_AM AM0:2;
++    __SE_AM AM1:2;
++    __SE_AM AM2:2;
++    __SE_AM AM3:2;
++    __SE_AM AM4:2;
++    __SE_AM AM5:2;
++    __SE_DECDIM DECDIM1:3;
++    __SE_DECDIMSD DECDIM1SD:2;
++    __SE_DECDIM DECDIM2:3;
++    __SE_DECDIMSD DECDIM2SD:2;
++    __SE_LEZR LEZR:3;
++    __SE_TEMPLATE_FMT TEMPLATE_FMT:3;
++} __SE_TEMPLATE_v2;
++#endif /* __SE_FEAT_TEMPLATE_V2 */
++
++#if defined(__SE_FEAT_TEMPLATE_V3)
++/*----------------------------------------------------------------------------*/
++/* __SE_TEMPLATE_v3 struct for use with SE initialization via __SEnOPEN()     */
++/* intrinsics.                                                                */
++/*----------------------------------------------------------------------------*/
++typedef struct __attribute__((__packed__)) __SE_TEMPLATE_v3
++{
++    uint64_t ICNT0:16;
++    uint64_t SPAD_PAD_WIDTH:16;
++    uint64_t ICNT1:16;
++    uint64_t INVERSE_DECDIM1_WIDTH:16;
++    uint64_t ICNT2:16;
++    uint64_t SPAD_STARTING_OFFSET:16;
++    uint64_t ICNT3:32;
++    uint64_t ICNT4:32;
++    uint64_t ICNT5:32;
++    uint64_t DECDIM1_WIDTH:32;
++    uint64_t SPAD_HORIZONTAL_WIDTH:16;
++    uint64_t _reserved0:16;
++    int64_t  DIM1:32;
++    int64_t  DIM2:32;
++    int64_t  DIM3:32;
++    int64_t  DIM4:32;
++    int64_t  DIM5:32;
++    uint64_t LEZR_CNT:8;
++    uint64_t _reserved1:24;
++    /* Flags */
++    __SE_ELETYPE ELETYPE:4;
++    __SE_SPARSE_CFG SPARSE_CFG:2;
++    uint64_t _reserved2:2;
++    __SE_PROMOTE PROMOTE:3;
++    __SE_FLOAT FLOAT:1;
++    __SE_VECLEN VECLEN:3;
++    uint64_t _reserved4:1;
++    uint64_t _reserved5:4;
++    __SE_DECIM DECIM:2;
++    __SE_FILLVAL FILLVAL:2;
++    __SE_DIMFMT DIMFMT:3;
++    __SE_DECDIM2_MODE DECDIM2_MODE:1;
++    uint64_t CBK0:4;
++    uint64_t CBK1:4;
++    __SE_AM AM0:2;
++    __SE_AM AM1:2;
++    __SE_AM AM2:2;
++    __SE_AM AM3:2;
++    __SE_AM AM4:2;
++    __SE_AM AM5:2;
++    __SE_DECDIM DECDIM1:3;
++    __SE_DECDIMSD DECDIM1SD:2;
++    __SE_SPAD_HORIZONTAL_BLOCK_DIM SPAD_HORIZONTAL_BLOCK_DIM:3;
++    __SE_SPAD_HORIZONTAL_PIXEL_DIM SPAD_HORIZONTAL_PIXEL_DIM:2;
++    __SE_LEZR LEZR:3;
++    __SE_TEMPLATE_FMT TEMPLATE_FMT:3;
++} __SE_TEMPLATE_v3;
++#endif /* __SE_FEAT_TEMPLATE_V3 */
++
++/*----------------------------------------------------------------------------*/
++/* Stream Address Generator vector lengths.                                   */
++/* Use the below enumerations to indicate the vector lengths in elements.     */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SA_VECLEN
++{
++    __SA_VECLEN_1ELEM = 0,
++    __SA_VECLEN_2ELEMS = 1,
++    __SA_VECLEN_4ELEMS = 2,
++    __SA_VECLEN_8ELEMS = 3,
++    __SA_VECLEN_16ELEMS = 4,
++    __SA_VECLEN_32ELEMS = 5,
++#if __C7X_VEC_SIZE_BYTES__ > 32
++    __SA_VECLEN_64ELEMS = 6,
++#endif /* __C7X_VEC_SIZE_BYTES__ > 32 */
++    /* reserved = 7 */
++    __SA_VECLEN_LAST = 7 /* Don't use directly. */
++} __SA_VECLEN;
++
++typedef enum __attribute__((__packed__)) __SA_INV_DD
++{
++    __SA_INV_DD_OFF = 0,
++    __SA_INV_DD_ON = 1,
++    __SA_INV_DD_LAST = 1 /* Don't use directly. */
++} __SA_INV_DD;
++
++/*----------------------------------------------------------------------------*/
++/* Template format selection for Stream Address Generator                     */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SA_DIMFMT
++{
++    __SA_DIMFMT_1D = 0,
++    __SA_DIMFMT_2D = 1,
++    __SA_DIMFMT_3D = 2,
++    __SA_DIMFMT_4D = 3,
++    __SA_DIMFMT_5D = 4,
++    __SA_DIMFMT_6D = 5,
++    /* reserved = 6 */
++    /* reserved = 7 */
++    __SA_DIMFMT_LAST = 7 /* Don't use directly. */
++} __SA_DIMFMT;
++
++/*----------------------------------------------------------------------------*/
++/* Stream Address Generator Data Strip Mining Decrement Dimension for ICNT0   */
++/* In this mode, the current I0 count is NOT reloaded with ICNT0 when each    */
++/* dimension expires.  The I0 count is only reloaded when the selected DECDIM */
++/* dimension expires, or a dimension higher above it expires.                 */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SA_DECDIM
++{
++    __SA_DECDIM_DIM0 = 0,
++    __SA_DECDIM_DIM1 = 1,
++    __SA_DECDIM_DIM2 = 2,
++    __SA_DECDIM_DIM3 = 3,
++    __SA_DECDIM_DIM4 = 4,
++    __SA_DECDIM_DIM5 = 5,
++    /* reserved = 6 */
++    /* reserved = 7 */
++    __SA_DECDIM_LAST = 7 /* Don't use directly. */
++} __SA_DECDIM;
++
++/*----------------------------------------------------------------------------*/
++/* Stream Address Generator Secondary Data Strip Mining Decrement Dimension   */
++/*----------------------------------------------------------------------------*/
++typedef enum __attribute__((__packed__)) __SA_DECDIMSD
++{
++    __SA_DECDIMSD_DIM0 = 0,
++    __SA_DECDIMSD_DIM1 = 1,
++    __SA_DECDIMSD_DIM2 = 2,
++    __SA_DECDIMSD_DIM3 = 3,
++    __SA_DECDIMSD_LAST = 3 /* Don't use directly. */
++} __SA_DECDIMSD;
++
++/*----------------------------------------------------------------------------*/
++/* __SA_TEMPLATE_v1 struct for use with SA initialization via __SAn_OPEN      */
++/* intrinsics.                                                                */
++/*----------------------------------------------------------------------------*/
++typedef struct __attribute__((__packed__)) __SA_TEMPLATE_v1
++{
++    uint64_t ICNT0:32;
++    uint64_t ICNT1:32;
++    uint64_t ICNT2:32;
++    uint64_t ICNT3:32;
++    uint64_t ICNT4:32;
++    uint64_t ICNT5:32;
++    uint64_t DECDIM1_WIDTH:32;
++    uint64_t DECDIM2_WIDTH:32;
++    int64_t  DIM1:32;
++    int64_t  DIM2:32;
++    int64_t  DIM3:32;
++    int64_t  DIM4:32;
++    int64_t  DIM5:32;
++    uint64_t DECDIM3_WIDTH:32;
++    /* Flags */
++    uint64_t _reserved2:12;
++    __SA_VECLEN VECLEN:3;
++    uint64_t _reserved3:6;
++    __SA_INV_DD INV_DD3:1;
++    __SA_INV_DD INV_DD1:1;
++    __SA_INV_DD INV_DD2:1;
++    __SA_DIMFMT DIMFMT:3;
++    uint64_t _reserved4:5;
++    uint64_t _reserved5:11;
++    __SA_DECDIM DECDIM3:3;
++    __SA_DECDIMSD DECDIM3SD:2;
++    __SA_DECDIM DECDIM1:3;
++    __SA_DECDIMSD DECDIM1SD:2;
++    __SA_DECDIM DECDIM2:3;
++    __SA_DECDIMSD DECDIM2SD:2;
++    uint64_t _reserved:6;
++} __SA_TEMPLATE_v1;
++
++#endif /* C7X_STRM_H */
+-- 
+2.55.0
+

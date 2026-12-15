@@ -1,0 +1,74 @@
+From 099f8b86cb4f51da64c1109bb0272d0bf4943bf1 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 34/59] thames: Prepare coefficients for 3x3 dense convolution
+
+Just change the loops to iterate over 3x3 weight filters.
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_conv_coefs.c        | 39 ++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_coefs.c b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+index 8771d02..f396b11 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+@@ -14,6 +14,31 @@
+ #include "thames_coefs.h"
+ #include "thames_conv_priv.h"
+ 
++static unsigned
++conv_calc_weight_index(const struct thames_operation *operation, unsigned channel,
++                       unsigned window_row, unsigned window_column,
++                       unsigned input_channel)
++{
++   const unsigned row = channel * operation->conv.window.height + window_row;
++   const unsigned column = row * operation->conv.window.width + window_column;
++
++   return column * operation->ifm.channels + input_channel;
++}
++
++static unsigned
++conv_calc_tap_index(const struct thames_operation *operation, unsigned window_row,
++                    unsigned window_column, unsigned input_channel)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned window_area = conv->window.height * conv->window.width;
++   const unsigned window_offset = window_row * conv->window.width + window_column;
++   unsigned tap_index;
++
++   tap_index = input_channel * window_area + window_offset;
++
++   return tap_index;
++}
++
+ static void
+ build_panel(struct thames_subgraph *subgraph, const struct thames_operation *operation)
+ {
+@@ -22,10 +47,20 @@ build_panel(struct thames_subgraph *subgraph, const struct thames_operation *ope
+    int8_t *panel = (int8_t *)(subgraph->constants_data + conv->coefs.weights_offset);
+ 
+    for (unsigned channel = 0; channel < operation->ofm.channels; channel++) {
+-      const int8_t *source = taps + channel * operation->ifm.channels;
+       int8_t *row = panel + channel * conv->panel_pitch;
+ 
+-      memcpy(row, source, operation->ifm.channels);
++      for (unsigned window_row = 0; window_row < conv->window.height; window_row++) {
++         for (unsigned window_column = 0; window_column < conv->window.width; window_column++) {
++            for (unsigned input_channel = 0; input_channel < operation->ifm.channels; input_channel++) {
++               const unsigned source_index =
++                  conv_calc_weight_index(operation, channel, window_row, window_column, input_channel);
++               const unsigned tap_index =
++                  conv_calc_tap_index(operation, window_row, window_column, input_channel);
++
++               row[tap_index] = taps[source_index];
++            }
++         }
++      }
+    }
+ }
+ 
+-- 
+2.55.0
+

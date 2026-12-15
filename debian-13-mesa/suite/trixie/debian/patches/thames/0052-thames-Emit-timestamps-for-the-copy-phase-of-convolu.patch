@@ -1,0 +1,199 @@
+From 65ef02153edf5ee41b4ed2145701defe2771157e Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 52/59] thames: Emit timestamps for the copy phase of
+ convolutions
+
+We are currently copying each tile and weight before each operation, but
+in the future this should happen via DMA in parallel to the previous
+operation.
+
+Measure indendently so we can better judge performance of the compute
+part of the kernels.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |  3 +++
+ .../drivers/thames/codegen/thames_conv_emit.c |  1 +
+ .../drivers/thames/codegen/thames_dw_emit.c   |  1 +
+ .../drivers/thames/codegen/thames_emit.h      |  1 +
+ .../drivers/thames/codegen/thames_graph.c     | 20 +++++++++++++++++++
+ .../drivers/thames/codegen/thames_units.c     |  4 ++++
+ src/gallium/drivers/thames/thames_ml.c        |  7 +++++--
+ src/gallium/drivers/thames/thames_ml.h        |  1 +
+ src/gallium/drivers/thames/thames_operation.h |  2 ++
+ 9 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 1ed40f3..ca8e039 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -72,6 +72,9 @@ unsigned thames_allocate_constants(struct thames_subgraph *subgraph, unsigned si
+ int32_t thames_calc_branch_offset(struct thames_emitter *emitter, unsigned branch,
+                                   unsigned target);
+ 
++void thames_emit_copy_cycle_start(struct thames_emitter *emitter);
++void thames_emit_copy_cycle_stop(struct thames_emitter *emitter);
++
+ #define THAMES_REG_PARAMS_BASE    A4
+ #define THAMES_REG_CONSTANTS_BASE D13
+ #define THAMES_REG_IO_BASE        D14
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index fc9a09a..bd9a04c 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -419,6 +419,7 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+    operation->constants_size = subgraph->constants_size - operation->constants_slot;
+ 
+    emitter.buf = kernel;
++   emitter.copy_cycle_offset = conv->copy_cycle_offset;
+ 
+    emit_bases(&emitter, subgraph, operation, input, output);
+ 
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_emit.c b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+index a7ad1c0..3847a9c 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+@@ -426,6 +426,7 @@ thames_compile_dw(struct thames_subgraph *subgraph,
+    operation->constants_size = subgraph->constants_size - operation->constants_slot;
+ 
+    emitter.buf = kernel;
++   emitter.copy_cycle_offset = operation->conv.copy_cycle_offset;
+ 
+    switch (dw_choose_walk(operation)) {
+    case DW_WALK_NARROW:
+diff --git a/src/gallium/drivers/thames/codegen/thames_emit.h b/src/gallium/drivers/thames/codegen/thames_emit.h
+index 5f68854..a2b5c76 100644
+--- a/src/gallium/drivers/thames/codegen/thames_emit.h
++++ b/src/gallium/drivers/thames/codegen/thames_emit.h
+@@ -25,6 +25,7 @@ struct thames_emitter {
+    struct thames_kernel_buffer *buf;
+    struct packet_state packet;
+    unsigned constants_slot;
++   unsigned copy_cycle_offset;
+ };
+ 
+ #define EMIT(insn)                                       \
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 634658f..5c3d6b5 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -46,6 +46,24 @@ emit_stamp(struct thames_emitter *emitter, unsigned offset)
+    EMIT(STD(D1, D0, D10, offset));
+ }
+ 
++void
++thames_emit_copy_cycle_start(struct thames_emitter *emitter)
++{
++   EMIT(MVC(S1, TSC, D0));
++}
++
++void
++thames_emit_copy_cycle_stop(struct thames_emitter *emitter)
++{
++   EMIT(MVC(S1, TSC, D10));
++   EMIT(SUBD(D1, D10, D0, D10));
++   THAMES_EMIT_TABLE_ORIGIN(THAMES_TABLE_STATUS_SLOT, D0);
++   EMIT(LDD(D1, D0, emitter->copy_cycle_offset, D11));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++   EMIT(ADDD(D1, D11, D10, D11));
++   EMIT(STD(D1, D11, D0, emitter->copy_cycle_offset));
++}
++
+ static void
+ emit_save_frame(struct thames_emitter *emitter)
+ {
+@@ -135,6 +153,7 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+    const unsigned entry_offset = offsetof(struct thames_status, entry_tsc);
+    const unsigned operations_offset = offsetof(struct thames_status, operations);
+    const unsigned end_offset = offsetof(struct thames_status_operation, end_tsc);
++   const unsigned copy_offset = offsetof(struct thames_status_operation, copy_cycles);
+    struct thames_kernel_buffer *kernel;
+    struct thames_emitter emitter = {0};
+    unsigned word_count;
+@@ -163,6 +182,7 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+          break;
+ 
+       case THAMES_OPERATION_TYPE_CONV:
++         operation->conv.copy_cycle_offset = status_offset + copy_offset;
+          if (operation->conv.depthwise)
+             thames_compile_dw(subgraph, operation, kernel);
+          else
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.c b/src/gallium/drivers/thames/codegen/thames_units.c
+index cf0ecd7..c9c8cc7 100644
+--- a/src/gallium/drivers/thames/codegen/thames_units.c
++++ b/src/gallium/drivers/thames/codegen/thames_units.c
+@@ -141,6 +141,8 @@ thames_units_fill_tile(struct thames_emitter *emitter, uint32_t tile_read_offset
+    EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, tile_write_offset, THAMES_UNITS_REG_CONFIGS_BASE));
+    thames_units_open_store(emitter, 0u);
+ 
++   thames_emit_copy_cycle_start(emitter);
++
+    if (steps) {
+       EMIT(MVKU32(L1, steps, UNITS_REG_FILL_COUNT));
+       EMIT(MVKU32(L1, 0x0u, UNITS_REG_FILL_INDEX));
+@@ -156,6 +158,8 @@ thames_units_fill_tile(struct thames_emitter *emitter, uint32_t tile_read_offset
+    if (rest)
+       emit_fill_tile_step(emitter, rest);
+ 
++   thames_emit_copy_cycle_stop(emitter);
++
+    EMIT(SECLOSE(D2, 0u));
+    EMIT(SACLOSE(C2, 0u));
+ }
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index df757bf..4734bab 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -679,8 +679,10 @@ thames_report_operations(struct thames_subgraph *subgraph,
+          thames_find_tensor(subgraph, operation->output_idx);
+       const char *type_name = get_operation_type_name(operation);
+       const uint64_t finished = status->operations[i].end_tsc;
++      const uint64_t copy = status->operations[i].copy_cycles;
+       uint64_t started;
+       uint64_t total;
++      uint64_t compute;
+ 
+       if (!finished)
+          break;
+@@ -694,9 +696,10 @@ thames_report_operations(struct thames_subgraph *subgraph,
+          started = status->operations[i - 1].end_tsc;
+ 
+       total = finished - started;
++      compute = total - copy;
+ 
+-      DBG("op %u %s %ux%ux%u cycles %" PRIu64 "\n", i, type_name, output->shape.height,
+-          output->shape.width, output->shape.channels, total);
++      DBG("op %u %s %ux%ux%u cycles %" PRIu64 " (copy %" PRIu64 ", compute %" PRIu64 ")\n", i, type_name, output->shape.height,
++          output->shape.width, output->shape.channels, total, copy, compute);
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index cf2666e..22c7b83 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -18,6 +18,7 @@
+ 
+ struct thames_status_operation {
+    uint64_t end_tsc;
++   uint64_t copy_cycles;
+ };
+ 
+ struct thames_status {
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 6f8879d..cb16467 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -115,6 +115,8 @@ struct thames_conv {
+    unsigned tile_lead_in;
+    struct thames_block tile;
+ 
++   unsigned copy_cycle_offset;
++
+    unsigned chunk_channels;
+ 
+    unsigned output_plane_pitch;
+-- 
+2.55.0
+

@@ -1,0 +1,453 @@
+From 7f5338028f6853eb43f7d0fccb55152ae0ca1b7f Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 46/59] thames: Add the narrow walk for the depthwise kernel
+
+Used for depthwise convolutions with input activations of small width.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_dw_config.c |  10 +
+ .../drivers/thames/codegen/thames_dw_emit.c   |  61 ++++++
+ .../drivers/thames/codegen/thames_dw_priv.h   |  41 ++++
+ .../drivers/thames/codegen/thames_dw_walk.c   | 198 ++++++++++++++++++
+ src/gallium/drivers/thames/meson.build        |   1 +
+ 5 files changed, 311 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_dw_walk.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_config.c b/src/gallium/drivers/thames/codegen/thames_dw_config.c
+index 756f0c1..9165080 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_config.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <assert.h>
++#include <stddef.h>
+ 
+ #include "util/macros.h"
+ 
+@@ -459,7 +460,10 @@ thames_dw_build_configs(struct thames_subgraph *subgraph,
+                         const struct thames_tensor *input)
+ {
+    const struct thames_conv *conv = &operation->conv;
++   const unsigned plane = operation->ifm.height * operation->ifm.width;
+    struct dw_configs *configs;
++   unsigned read_offset;
++   unsigned write_offset;
+ 
+    chunk->configs = thames_allocate_constants(subgraph, sizeof(struct dw_configs), DW_CONFIG_SIZE);
+    configs = (struct dw_configs *)(subgraph->constants_data + chunk->configs);
+@@ -489,6 +493,12 @@ thames_dw_build_configs(struct thames_subgraph *subgraph,
+    build_tile_read_template(&configs->tile_read_template, operation, input);
+    build_tile_write_template(&configs->tile_write_template, operation);
+ 
++   read_offset = (unsigned)offsetof(struct dw_configs, tile_read_template);
++   write_offset = (unsigned)offsetof(struct dw_configs, tile_write_template);
++   chunk->tile_read = chunk->configs + read_offset;
++   chunk->tile_write = chunk->configs + write_offset;
++   chunk->tile_vectors = conv->chunk_channels * DIV_ROUND_UP(plane, 32u);
++
+    chunk->fill = (unsigned)(uint8_t)input->zero_point;
+    chunk->activations_offset = -(int)(dw_calc_border_top(operation) * operation->ifm.width + dw_calc_border_left(operation));
+ 
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_emit.c b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+index e1ed66a..b29d815 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+@@ -88,6 +88,14 @@ thames_dw_emit_group_setup(struct thames_emitter *emitter)
+    EMIT(SAOPEN(C2, THAMES_UNITS_REG_SCALE_TEMPLATE_CONTROL, 3u));
+ }
+ 
++void
++thames_dw_emit_run_store_base(struct thames_emitter *emitter)
++{
++   EMIT(ADDD_I(D1, DW_REG_STORE_BASE, 0x0u, DW_REG_RUN_STORE_BASE));
++   EMIT(MV(D1, DW_REG_RUN_STORE_BASE, DW_REG_STORE_CURSOR));
++   EMIT(MV(D1, DW_REG_RUN_STORE_BASE, DW_REG_DRAIN_STORE_BASE));
++}
++
+ void
+ thames_dw_open_units(struct thames_emitter *emitter, const struct dw_chunk *chunk)
+ {
+@@ -256,6 +264,53 @@ thames_dw_emit_group_backedge(struct thames_emitter *emitter)
+    EMIT(SABRK_M2(M2, 4u, 1u));
+ }
+ 
++void
++thames_dw_emit_bases(struct thames_emitter *emitter,
++                     const struct thames_subgraph *subgraph,
++                     const struct thames_operation *operation,
++                     const struct thames_tensor *input,
++                     const struct thames_tensor *output)
++{
++   const struct thames_address_range tile_data = thames_conv_get_tile_data(&operation->conv);
++   const unsigned scale_gap = operation->conv.coefs.scale_offset - operation->conv.coefs.weights_offset;
++   const unsigned bias_gap = operation->conv.coefs.bias_offset - operation->conv.coefs.weights_offset;
++   const unsigned shift_gap = operation->conv.coefs.shift_offset - operation->conv.coefs.weights_offset;
++
++   THAMES_EMIT_ADDRESS_RANGE_BASE(DW_REG_READ_BASE, &input->address_range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(DW_REG_STORE_BASE, &output->address_range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(DW_REG_WEIGHT_PANEL, &operation->conv.panel.range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(DW_REG_TILE_BASE, &tile_data);
++
++   EMIT(ADDD_I(D1, DW_REG_WEIGHT_PANEL, scale_gap, DW_REG_SCALE_BASE));
++   EMIT(ADDD_I(D1, DW_REG_WEIGHT_PANEL, bias_gap, DW_REG_BIAS_BASE));
++   EMIT(ADDD_I(D1, DW_REG_WEIGHT_PANEL, shift_gap, DW_REG_SHIFT_BASE));
++
++   EMIT(MVKU32(L1, 0x0u, DW_REG_FIRST_RUN));
++}
++
++void
++thames_dw_emit_chunk_advance(struct thames_emitter *emitter,
++                             const struct thames_operation *operation, unsigned loop)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned plane = operation->ifm.height * operation->ifm.width;
++   const unsigned channel_pitch = thames_calc_channel_pitch(plane);
++   const unsigned panel_size = dw_calc_channel_panel_size(operation);
++   const int weight_step = (int)(conv->chunk_channels * panel_size);
++   const int read_step = (int)(conv->chunk_channels * channel_pitch);
++   const int store_step = (int)(conv->chunk_channels * conv->output_plane_pitch);
++
++   EMIT(ADDW_I(D1, DW_REG_CHUNK_INDEX, 0x1u, DW_REG_CHUNK_INDEX));
++   EMIT(ADDD_I(D1, DW_REG_WEIGHT_PANEL, weight_step,
++               DW_REG_WEIGHT_PANEL));
++   EMIT(ADDD_I(D1, DW_REG_READ_BASE, read_step, DW_REG_READ_BASE));
++   EMIT(ADDD_I(D1, DW_REG_STORE_BASE, store_step,
++               DW_REG_STORE_BASE));
++   EMIT(MVKU32(L1, dw_calc_num_chunks(operation), DW_REG_CHUNK_COUNT));
++   EMIT(CMPGTW(L1, DW_REG_CHUNK_COUNT, DW_REG_CHUNK_INDEX, A0));
++   thames_emit_loop_end(emitter, loop);
++}
++
+ void
+ thames_dw_emit_closes(struct thames_emitter *emitter)
+ {
+@@ -274,6 +329,7 @@ thames_compile_dw(struct thames_subgraph *subgraph,
+ {
+    const struct thames_tensor *input;
+    const struct thames_tensor *output;
++   struct thames_emitter emitter = {0};
+    struct dw_chunk chunk = {0};
+ 
+    input = thames_find_tensor(subgraph, operation->input_idx[0]);
+@@ -286,4 +342,9 @@ thames_compile_dw(struct thames_subgraph *subgraph,
+    thames_dw_build_configs(subgraph, operation, &chunk, input);
+    operation->constants_slot = chunk.configs;
+    operation->constants_size = subgraph->constants_size - operation->constants_slot;
++
++   emitter.buf = kernel;
++
++   thames_dw_emit_narrow(&emitter, subgraph, operation, &chunk, input,
++                         output);
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_priv.h b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+index 3ce05dc..bf43aec 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+@@ -31,15 +31,29 @@ _Static_assert(sizeof(__HWA_CONFIG_REG_v1) == DW_CONFIG_SIZE, "");
+ #define DW_MMA_OFFSET_SIZE   64u
+ #define DW_VPERM_CONTROL_SIZE 32u
+ 
++#define DW_REG_READ_BASE        THAMES_UNITS_REG_FILL_READ_BASE
++#define DW_REG_STORE_BASE       A10
+ #define DW_REG_DRAIN_STORE_BASE A2
++#define DW_REG_SCALE_BASE       A8
++#define DW_REG_BIAS_BASE        A7
++#define DW_REG_SHIFT_BASE       A9
++#define DW_REG_CHUNK_INDEX      A3
++#define DW_REG_CHUNK_COUNT      A2
++#define DW_REG_FIRST_RUN        AL0
+ 
+ #define DW_REG_TILE_BASE        THAMES_UNITS_REG_FILL_TILE_BASE
+ #define DW_REG_ACTIVATIONS_CURSOR D9
++#define DW_REG_WEIGHT_PANEL     D8
++#define DW_REG_RUN_STORE_BASE   D10
+ #define DW_REG_STORE_CURSOR     D0
+ #define DW_REG_RESULT           VB0
+ #define DW_REG_LOOP_COUNT       A0
+ #define DW_REG_WEIGHT           VBL0
+ 
++#define DW_HWAOPEN_BIAS_LOW 0x8u
++#define DW_HWAOPEN_SCALE    0xau
++#define DW_HWAOPEN_SHIFT    0xbu
++
+ #define DW_CONFIGS_OFFSET(field) ((uint32_t)offsetof(struct dw_configs, field))
+ 
+ #define DW_MMA_SIZE     32u
+@@ -59,6 +73,9 @@ _Static_assert(sizeof(__HWA_CONFIG_REG_v1) == DW_CONFIG_SIZE, "");
+ 
+ struct dw_chunk {
+    unsigned configs;
++   unsigned tile_read;
++   unsigned tile_write;
++   unsigned tile_vectors;
+ 
+    unsigned fill;
+    int activations_offset;
+@@ -92,6 +109,12 @@ dw_calc_channel_panel_size(const struct thames_operation *operation)
+    return operation->conv.window.height * operation->conv.window.height * operation->conv.window.width;
+ }
+ 
++static inline unsigned
++dw_calc_num_chunks(const struct thames_operation *operation)
++{
++   return operation->ofm.channels / operation->conv.chunk_channels;
++}
++
+ static inline enum dw_walk
+ dw_choose_walk(const struct thames_operation *operation)
+ {
+@@ -106,14 +129,32 @@ void thames_dw_build_configs(struct thames_subgraph *subgraph,
+                              struct dw_chunk *chunk,
+                              const struct thames_tensor *input);
+ 
++void thames_dw_emit_bases(struct thames_emitter *emitter,
++                          const struct thames_subgraph *subgraph,
++                          const struct thames_operation *operation,
++                          const struct thames_tensor *input,
++                          const struct thames_tensor *output);
++
+ void thames_dw_open_units(struct thames_emitter *emitter, const struct dw_chunk *chunk);
+ 
+ void thames_dw_emit_group_setup(struct thames_emitter *emitter);
+ 
++void thames_dw_emit_run_store_base(struct thames_emitter *emitter);
++
+ void thames_dw_emit_body(struct thames_emitter *emitter, const struct dw_chunk *chunk);
+ 
+ void thames_dw_emit_group_backedge(struct thames_emitter *emitter);
+ 
++void thames_dw_emit_chunk_advance(struct thames_emitter *emitter,
++                                  const struct thames_operation *operation, unsigned loop);
++
+ void thames_dw_emit_closes(struct thames_emitter *emitter);
+ 
++void thames_dw_emit_narrow(struct thames_emitter *emitter,
++                           const struct thames_subgraph *subgraph,
++                           const struct thames_operation *operation,
++                           const struct dw_chunk *chunk,
++                           const struct thames_tensor *input,
++                           const struct thames_tensor *output);
++
+ #endif /* THAMES_DW_PRIV_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_walk.c b/src/gallium/drivers/thames/codegen/thames_dw_walk.c
+new file mode 100644
+index 0000000..4e327b0
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_dw_walk.c
+@@ -0,0 +1,198 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <stdint.h>
++
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++#include "thames_dw_priv.h"
++#include "thames_emit.h"
++#include "thames_units.h"
++
++#include "asm/assembler.h"
++
++#define DW_REG_CHANNELS_REMAINING A14
++#define DW_REG_BANK_CHANNELS      A11
++#define DW_REG_PAIR_COUNT         A1
++#define DW_REG_WEIGHT_ROW0        VBL0
++#define DW_REG_WEIGHT_ROW1        VBL1
++#define DW_REG_WEIGHT_ROW2        VBL2
++
++#define DW_WINDOW_ROWS 3u
++
++static void
++dw_channel_columns(struct thames_emitter *emitter,
++                   unsigned channels)
++{
++   EMIT(VLD32B(D1, DW_REG_SCALE_BASE, 0x0u, VB3));
++   EMIT(VLD32B(D1, DW_REG_SHIFT_BASE, 0x0u, VB2));
++   EMIT(VLD32B(D1, DW_REG_BIAS_BASE, 0x0u, VB0));
++   thames_emit_nop(emitter, 3u);
++   EMIT(VPERM(C2, VBM1, VB3, VBL0));
++   EMIT(VPERM(C2, VBM1, VB2, VBL1));
++   EMIT(VPERM(C2, VBM3, VB0, VBL2));
++   thames_emit_nop(emitter, 1u);
++
++   EMIT(HWAOPEN(L2, VBL0, VBL0, DW_HWAOPEN_SCALE, MMA0));
++   EMIT(VMVK32(S2, 0x0u, VBL3, 1u));
++   EMIT(HWAOPEN(L2, VBL1, VBL1, DW_HWAOPEN_SHIFT, MMA0));
++   {
++      EMIT(HWAOPEN(L2, VBL3, VBL2, DW_HWAOPEN_BIAS_LOW, MMA0, 1u));
++      EMIT(CMPEQW_I(L1, DW_REG_FIRST_RUN, 0x0u, A0, 0u));
++   }
++   {
++      EMIT(HWAOPEN(C2, THAMES_UNITS_REG_MMA_CONFIG_CONTROL,
++                   THAMES_UNITS_REG_HALF_HIGH, 0x0u, MMA0, 1u));
++      EMIT(ADDD_I(D1, DW_REG_BIAS_BASE, 4u * channels,
++                  DW_REG_BIAS_BASE, 1u));
++      EMIT(ADDD_I(D2, DW_REG_SCALE_BASE, channels,
++                  DW_REG_SCALE_BASE, 1u));
++      EMIT(ADDD_I(L1, DW_REG_SHIFT_BASE, channels,
++                  DW_REG_SHIFT_BASE, 1u));
++      EMIT(B_P(PRED_NOT(A0), B1, 0, 0u));
++   }
++}
++
++static void
++emit_narrow_pairs(struct thames_emitter *emitter, const struct dw_chunk *chunk)
++{
++   unsigned loop;
++
++   EMIT(ADDW_I(D1, DW_REG_BANK_CHANNELS, 0x1u, AL1));
++   EMIT(SHRW_I(L1, AL1, 0x1u, DW_REG_PAIR_COUNT));
++
++   loop = thames_emit_position(emitter);
++   thames_dw_emit_run_store_base(emitter);
++   dw_channel_columns(emitter, 2u);
++   thames_dw_emit_body(emitter, chunk);
++   thames_dw_emit_group_backedge(emitter);
++   EMIT(ADDW_I(D1, DW_REG_PAIR_COUNT, -1, DW_REG_PAIR_COUNT));
++   EMIT(B_P(PRED(DW_REG_PAIR_COUNT), B1, thames_calc_branch_offset(emitter, thames_emit_position(emitter), loop)));
++   thames_emit_delay_slots(emitter);
++}
++
++static void
++emit_narrow_weight_loads(struct thames_emitter *emitter)
++{
++   EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW0));
++   EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW1));
++   EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW2));
++}
++
++static void
++emit_narrow_weight_pushes(struct thames_emitter *emitter)
++{
++   EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW0));
++   EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW1));
++   EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW2));
++}
++
++static void
++emit_narrow_weight_bank(struct thames_emitter *emitter, bool single_channel_bank)
++{
++   const unsigned loop_words = 2u * DW_WINDOW_ROWS + 3u;
++   unsigned skip = 0;
++   unsigned loop;
++
++   EMIT(UNPROT(0x1u));
++   EMIT(ADDW_I(D1, DW_REG_BANK_CHANNELS, -1, A0));
++   emit_narrow_weight_loads(emitter);
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD + 1u - DW_WINDOW_ROWS);
++   if (single_channel_bank) {
++      skip = thames_emit_position(emitter);
++      EMIT(B_P(PRED_NOT(A0), B1, 0, 0u));
++      thames_emit_delay_slots(emitter);
++   }
++
++   thames_emit_keep_span_in_fetch_packet(emitter, 0u, loop_words);
++   loop = thames_emit_position(emitter);
++   {
++      EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW0, 1u));
++      EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW0));
++   }
++   {
++      EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW1, 1u));
++      EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW1));
++   }
++   {
++      EMIT(HWALDA(L2, DW_REG_WEIGHT_ROW2, 1u));
++      EMIT(VLD32B_SA2_PI(D1, DW_REG_WEIGHT_PANEL, 2, DW_REG_WEIGHT_ROW2));
++   }
++   EMIT(ADDW_I(D1, A0, -1, A0));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD - DW_WINDOW_ROWS - 1u);
++   EMIT(B_P(PRED(A0), B1, 0, 0u));
++   thames_emit_patch_branch(emitter, thames_emit_position(emitter) - 1, loop);
++   assert(thames_emit_position(emitter) - loop == loop_words);
++
++   if (single_channel_bank)
++      thames_emit_patch_branch(emitter, skip, thames_emit_position(emitter));
++   emit_narrow_weight_pushes(emitter);
++   EMIT(PROT());
++}
++
++static void
++emit_narrow_banks(struct thames_emitter *emitter, const struct thames_operation *operation,
++                  const struct dw_chunk *chunk)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned bank_channels = ((64u / conv->window.height) + 0x1fu) & 0x1eu;
++   unsigned loop;
++
++   EMIT(MVKU32(L1, conv->chunk_channels, DW_REG_CHANNELS_REMAINING));
++   EMIT(MVKU32(L1, bank_channels, DW_REG_BANK_CHANNELS));
++   loop = thames_emit_position(emitter);
++   EMIT(CMPGEW(L1, DW_REG_CHANNELS_REMAINING, DW_REG_BANK_CHANNELS,
++               A0));
++   EMIT(MV_P(PRED_NOT(A0), D1, DW_REG_CHANNELS_REMAINING,
++             DW_REG_BANK_CHANNELS));
++   EMIT(SUBW(S1, DW_REG_CHANNELS_REMAINING, DW_REG_BANK_CHANNELS,
++             DW_REG_CHANNELS_REMAINING));
++
++   thames_dw_emit_group_setup(emitter);
++   emit_narrow_weight_bank(emitter, conv->chunk_channels % bank_channels == 1u);
++   emit_narrow_pairs(emitter, chunk);
++
++   EMIT(SACLOSE(C2, 0x3u));
++   EMIT(CMPGTW_I(L1, DW_REG_CHANNELS_REMAINING, 0x0u, A0));
++   thames_emit_loop_end(emitter, loop);
++}
++
++static void
++emit_narrow_chunk(struct thames_emitter *emitter, const struct thames_operation *operation,
++                  const struct dw_chunk *chunk)
++{
++   thames_units_fill_tile(emitter, chunk->tile_read, chunk->tile_write, chunk->tile_vectors);
++   thames_dw_open_units(emitter, chunk);
++
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE,
++               DW_CONFIGS_OFFSET(scale_shift_narrow), VBM1));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE,
++               DW_CONFIGS_OFFSET(bias_narrow), VBM3));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++
++   emit_narrow_banks(emitter, operation, chunk);
++}
++
++void
++thames_dw_emit_narrow(struct thames_emitter *emitter,
++                      const struct thames_subgraph *subgraph,
++                      const struct thames_operation *operation,
++                      const struct dw_chunk *chunk,
++                      const struct thames_tensor *input,
++                      const struct thames_tensor *output)
++{
++   unsigned loop;
++
++   thames_dw_emit_bases(emitter, subgraph, operation, input, output);
++
++   EMIT(MVKU32(L1, 0x0u, DW_REG_CHUNK_INDEX));
++   loop = thames_emit_position(emitter);
++   emit_narrow_chunk(emitter, operation, chunk);
++   if (dw_calc_num_chunks(operation) > 1u)
++      thames_dw_emit_chunk_advance(emitter, operation, loop);
++
++   thames_dw_emit_closes(emitter);
++}
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index da53292..56a5a9b 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -13,6 +13,7 @@ files_thames = files(
+   'codegen/thames_dw_config.c',
+   'codegen/thames_dw_emit.c',
+   'codegen/thames_dw_schedule.c',
++  'codegen/thames_dw_walk.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+   'codegen/thames_nchw_rgb.c',
+-- 
+2.55.0
+

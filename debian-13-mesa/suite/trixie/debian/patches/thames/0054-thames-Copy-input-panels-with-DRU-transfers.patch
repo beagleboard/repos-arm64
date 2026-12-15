@@ -1,0 +1,502 @@
+From b736ce0bcd951ed664357c73fa292f6628659a9f Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Thu, 1 Oct 2026 18:29:10 +0200
+Subject: [PATCH 54/59] thames: Copy input panels with DRU transfers
+
+Use the code from the previous commit to setup transfers for the input
+panels for convolutions.
+
+Same as with weights, we bring a panel in while the previous one is
+being consumed by the MMA, all in the steady state.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |  7 ++
+ .../drivers/thames/codegen/thames_conv_emit.c | 98 ++++++++++++++++++-
+ .../drivers/thames/codegen/thames_conv_priv.h |  4 +
+ .../drivers/thames/codegen/thames_conv_walk.c | 11 ++-
+ .../drivers/thames/codegen/thames_graph.c     | 10 ++
+ src/gallium/drivers/thames/thames_arena.c     | 95 +++++++++++++++++-
+ src/gallium/drivers/thames/thames_transfer.c  | 43 +++++++-
+ src/gallium/drivers/thames/thames_transfer.h  |  2 +
+ 8 files changed, 264 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index b8425f3..d17c316 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -83,6 +83,8 @@ void thames_transfer_emit_wait(struct thames_emitter *emitter,
+                                const struct thames_subgraph *subgraph,
+                                unsigned channel, unsigned queued_behind);
+ 
++void thames_emit_tile_event_wait(struct thames_emitter *emitter);
++
+ #define THAMES_REG_PARAMS_BASE    A4
+ #define THAMES_REG_CONSTANTS_BASE D13
+ #define THAMES_REG_IO_BASE        D14
+@@ -130,6 +132,11 @@ void thames_add_calc_quant(struct thames_add *add,
+ 
+ bool thames_nchw_is_rgb(const struct thames_operation *operation);
+ 
++bool thames_conv_can_walk_tiles(const struct thames_conv *conv);
++
++unsigned thames_conv_calc_walk_overread(const struct thames_operation *operation,
++                                        const struct thames_tensor *input);
++
+ void thames_compile_add(struct thames_subgraph *subgraph,
+                         struct thames_operation *operation,
+                         struct thames_kernel_buffer *kernel);
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 80ee3bf..e708f92 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -35,13 +35,104 @@ set_loop_branch(struct thames_emitter *emitter, unsigned loop)
+    thames_emit_patch_branch(emitter, thames_emit_position(emitter) - 1, loop);
+ }
+ 
++static unsigned
++count_tiles(const struct thames_conv *conv)
++{
++   if (conv->remainder_pixels)
++      return conv->full_chunks + 1u;
++
++   return conv->full_chunks;
++}
++
++static unsigned
++calc_tile_row_size(const struct thames_conv *conv)
++{
++   return conv_calc_pixel_blocks(conv->chunk_pixels) * THAMES_CONV_MMA_VECTOR;
++}
++
++bool
++thames_conv_can_walk_tiles(const struct thames_conv *conv)
++{
++   if (conv->walk != CONV_WALK_POINTWISE)
++      return false;
++
++   if (count_tiles(conv) < 2u)
++      return false;
++
++   return calc_tile_row_size(conv) <= UINT16_MAX;
++}
++
++unsigned
++thames_conv_calc_walk_overread(const struct thames_operation *operation,
++                               const struct thames_tensor *input)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned plane_stride = thames_tensor_get_plane_stride(input);
++   const unsigned reach = (operation->ifm.channels - 1u) * plane_stride +
++                          (count_tiles(conv) - 1u) * conv->chunk_pixels +
++                          calc_tile_row_size(conv);
++   const unsigned image_size = thames_tensor_get_image_size(input);
++
++   if (reach <= image_size)
++      return 0;
++
++   return reach - image_size;
++}
++
++static void
++transfer_tile(struct thames_subgraph *subgraph,
++              const struct thames_operation *operation,
++              const struct thames_tensor *input)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const struct thames_address_range tile_data = thames_conv_get_tile_data(conv);
++   struct thames_transfer transfer = {
++      .source.region = input->address_range.region,
++      .source.offset = input->address_range.offset,
++      .source.row_pitch = thames_tensor_get_plane_stride(input),
++      .destination.region = tile_data.region,
++      .destination.offset = tile_data.offset,
++      .destination.row_pitch = conv->tile_pitch,
++      .row_size = calc_tile_row_size(conv),
++      .rows = operation->ifm.channels,
++      .channel = conv->tile.channel,
++      .triggered = true,
++      .group_start = conv->tile.group_start,
++   };
++
++   if (conv->tile.triggered) {
++      transfer.tiles = count_tiles(conv);
++      transfer.source.tile_step = conv->chunk_pixels;
++      transfer.destination.tile_step = conv->chunk_pixels;
++   }
++
++   util_dynarray_append(&subgraph->transfers, transfer);
++}
++
++void
++thames_conv_emit_tile_pulse(struct thames_emitter *emitter,
++                            const struct thames_subgraph *subgraph,
++                            const struct thames_operation *operation)
++{
++   thames_transfer_emit_trigger(emitter, subgraph, operation->conv.tile.channel);
++}
++
+ void
+ thames_conv_emit_tile_fill(struct thames_emitter *emitter,
+                            const struct thames_subgraph *subgraph,
+                            const struct thames_operation *operation,
+                            const struct conv_chunk *chunk)
+ {
+-   thames_units_fill_tile(emitter, chunk->tile_read, chunk->tile_write, chunk->tile_vectors);
++   assert(!operation->conv.tile.triggered);
++
++   if (operation->conv.tile.transferred) {
++      thames_transfer_emit_trigger(emitter, subgraph,
++                                   operation->conv.tile.channel);
++      thames_transfer_emit_wait(emitter, subgraph, operation->conv.tile.channel,
++                                operation->conv.tile.queued_behind);
++   } else {
++      thames_units_fill_tile(emitter, chunk->tile_read, chunk->tile_write, chunk->tile_vectors);
++   }
+ }
+ 
+ static void
+@@ -426,10 +517,15 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+       thames_transfer_add_panel(subgraph, conv, conv->panel_size);
+       thames_transfer_emit_trigger(&emitter, subgraph,
+                                    conv->panel.channel);
++      if (conv->tile.triggered)
++         thames_conv_emit_tile_pulse(&emitter, subgraph, operation);
+       thames_transfer_emit_wait(&emitter, subgraph, conv->panel.channel,
+                                 conv->panel.queued_behind);
+    }
+ 
++   if (conv->tile.transferred)
++      transfer_tile(subgraph, operation, input);
++
+    emit_bases(&emitter, subgraph, operation, input, output);
+ 
+    switch (conv->walk) {
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index 562f88a..b81c106 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -165,6 +165,10 @@ void thames_conv_build_configs(struct thames_subgraph *subgraph,
+ void thames_conv_emit_body(struct thames_emitter *emitter,
+                            const struct conv_chunk *chunk);
+ 
++void thames_conv_emit_tile_pulse(struct thames_emitter *emitter,
++                                 const struct thames_subgraph *subgraph,
++                                 const struct thames_operation *operation);
++
+ void thames_conv_emit_tile_fill(struct thames_emitter *emitter,
+                                 const struct thames_subgraph *subgraph,
+                                 const struct thames_operation *operation,
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_walk.c b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+index 0193254..4d8d0a4 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_walk.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+@@ -17,7 +17,13 @@ emit_chunk(struct thames_emitter *emitter,
+            const struct thames_operation *operation,
+            const struct conv_chunk *chunk, bool last)
+ {
+-   thames_conv_emit_tile_fill(emitter, subgraph, operation, chunk);
++   if (operation->conv.tile.triggered) {
++      thames_emit_tile_event_wait(emitter);
++      if (!last)
++         thames_conv_emit_tile_pulse(emitter, subgraph, operation);
++   } else {
++      thames_conv_emit_tile_fill(emitter, subgraph, operation, chunk);
++   }
+ 
+    thames_conv_emit_body(emitter, chunk);
+ }
+@@ -36,6 +42,9 @@ thames_conv_emit_pointwise(struct thames_emitter *emitter,
+ 
+    if (conv->remainder_pixels) {
+       last = &chunks[CONV_CHUNK_REMAINDER];
++   } else if (conv->tile.triggered) {
++      looped_chunks--;
++      last = full;
+    }
+ 
+    EMIT(MVKU32(L1, 0x0u, CONV_REG_CHUNK_INDEX));
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 589389f..28ab402 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -18,6 +18,8 @@
+ 
+ #define THAMES_SYSCALL_TRANSFER_GROUP 2u
+ 
++#define THAMES_SYSCALL_TILE_EVENT 3u
++
+ unsigned
+ thames_allocate_constants(struct thames_subgraph *subgraph, unsigned size,
+                           unsigned align)
+@@ -74,6 +76,14 @@ emit_system_call(struct thames_emitter *emitter, unsigned number)
+       EMIT(NOP(1u));
+ }
+ 
++void
++thames_emit_tile_event_wait(struct thames_emitter *emitter)
++{
++   thames_emit_copy_cycle_start(emitter);
++   emit_system_call(emitter, THAMES_SYSCALL_TILE_EVENT);
++   thames_emit_copy_cycle_stop(emitter);
++}
++
+ static void
+ emit_save_frame(struct thames_emitter *emitter)
+ {
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+index 37af6e6..8831e33 100644
+--- a/src/gallium/drivers/thames/thames_arena.c
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -24,6 +24,25 @@ calc_slot_reserved(const struct thames_tensor *tensor, unsigned overread)
+    return ALIGN_POT(image_size + overread, THAMES_L2_SLOT_ALIGN) + THAMES_LOAD_OVERREAD;
+ }
+ 
++static unsigned
++calc_walk_overread(const struct thames_subgraph *subgraph,
++                   const struct thames_tensor *tensor)
++{
++   unsigned overread = 0;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type != THAMES_OPERATION_TYPE_CONV)
++         continue;
++
++      if (!operation->conv.tile.triggered || operation->input_idx[0] != tensor->index)
++         continue;
++
++      overread = MAX2(overread, thames_conv_calc_walk_overread(operation, tensor));
++   }
++
++   return overread;
++}
++
+ struct slot_interval {
+    struct thames_tensor *tensor;
+    struct thames_address_range *address_range;
+@@ -124,7 +143,7 @@ place_shared_slots(struct thames_subgraph *subgraph)
+          continue;
+ 
+       slots[i].tensor = tensor;
+-      slots[i].reserved = calc_slot_reserved(tensor, 0);
++      slots[i].reserved = calc_slot_reserved(tensor, calc_walk_overread(subgraph, tensor));
+       i++;
+    }
+ 
+@@ -239,6 +258,17 @@ place_scratch_in_l2(struct thames_subgraph *subgraph)
+    return THAMES_L2_ARENA;
+ }
+ 
++static struct thames_operation *
++find_first_conv(struct thames_subgraph *subgraph)
++{
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type == THAMES_OPERATION_TYPE_CONV && !operation->conv.depthwise)
++         return operation;
++   }
++
++   return NULL;
++}
++
+ static unsigned
+ append_block_intervals(struct thames_subgraph *subgraph,
+                        struct slot_interval *slots, unsigned count)
+@@ -422,11 +452,63 @@ place_resident_slots(struct thames_subgraph *subgraph)
+    free(considered);
+ }
+ 
++static bool
++can_transfer_tile(const struct thames_conv *conv)
++{
++   if (conv->walk == CONV_WALK_STRIDED)
++      return false;
++
++   return conv->full_chunks == 1u && !conv->remainder_pixels;
++}
++
++static void
++choose_tile_transfer(struct thames_subgraph *subgraph)
++{
++   const struct drm_thames_caps *caps = thames_subgraph_get_caps(subgraph);
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++   struct thames_operation *first_conv = find_first_conv(subgraph);
++
++   if (!first_conv || !thames_transfer_can_carry(caps))
++      return;
++
++   if (!can_transfer_tile(&first_conv->conv))
++      return;
++
++   first_conv->conv.tile.transferred = true;
++   first_conv->conv.tile.channel = core_info->dru_channel_count - 1u;
++}
++
++static bool
++can_walk_tile(const struct thames_subgraph *subgraph,
++              const struct thames_operation *operation, unsigned panel)
++{
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned channel = thames_transfer_calc_channel(core_info, panel);
++   const unsigned next_channel = thames_transfer_calc_channel(core_info, panel + 1u);
++
++   if (channel == next_channel)
++      return false;
++
++   if (!conv->panel.triggered || !thames_conv_can_walk_tiles(conv))
++      return false;
++
++   if (thames_address_range_is_in_l2(&conv->tile.range))
++      return true;
++
++   return tile_fits_aux(subgraph, operation);
++}
++
+ static void
+ choose_triggered_transfers(struct thames_subgraph *subgraph)
+ {
+    const struct drm_thames_caps *caps = thames_subgraph_get_caps(subgraph);
++   struct thames_operation *first_conv = find_first_conv(subgraph);
+    unsigned transfers = 0;
++   unsigned triggered = 0;
++
++   if (first_conv && first_conv->conv.tile.transferred)
++      transfers++;
+ 
+    util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
+       if (operation->type != THAMES_OPERATION_TYPE_CONV || !thames_address_range_is_in_l2(&operation->conv.panel.range))
+@@ -437,6 +519,16 @@ choose_triggered_transfers(struct thames_subgraph *subgraph)
+       operation->conv.panel.transferred = true;
+       operation->conv.panel.triggered = true;
+       transfers++;
++
++      const unsigned panel = triggered++;
++
++      if (transfers < caps->max_transfers &&
++          can_walk_tile(subgraph, operation, panel)) {
++         operation->conv.tile.transferred = true;
++         operation->conv.tile.triggered = true;
++         transfers++;
++         triggered++;
++      }
+    }
+ }
+ 
+@@ -526,6 +618,7 @@ thames_arena_place_tensors(struct thames_subgraph *subgraph)
+    if (!util_dynarray_num_elements(&subgraph->tensors, struct thames_tensor))
+       return;
+ 
++   choose_tile_transfer(subgraph);
+    place_resident_slots(subgraph);
+    choose_triggered_transfers(subgraph);
+    thames_transfer_plan_groups(subgraph);
+diff --git a/src/gallium/drivers/thames/thames_transfer.c b/src/gallium/drivers/thames/thames_transfer.c
+index dfe7ec5..57cde31 100644
+--- a/src/gallium/drivers/thames/thames_transfer.c
++++ b/src/gallium/drivers/thames/thames_transfer.c
+@@ -25,7 +25,9 @@ enum transfer_word {
+ };
+ 
+ #define TRANSFER_TRIGGER0_GLOBAL0 (1u << 8)
++#define TRANSFER_TRIGGER0_ICNT2 (1u << 10)
+ #define TRANSFER_TRIGGER0_WHOLE (3u << 10)
++#define TRANSFER_EVENT_ICNT2 (2u << 6)
+ #define TRANSFER_SUPPRESS_EVENT (1u << 26)
+ 
+ static uint32_t
+@@ -111,13 +113,27 @@ thames_transfer_build_record(const struct thames_transfer *transfer,
+    record->channel = transfer->channel;
+ 
+    record->words[TRANSFER_WORD_FLAGS] = THAMES_TRANSFER_TYPE_BLOCK_MOVE;
+-   if (transfer->triggered)
++   if (transfer->triggered && transfer->tiles > 1u)
++      record->words[TRANSFER_WORD_FLAGS] |=
++         TRANSFER_TRIGGER0_GLOBAL0 | TRANSFER_TRIGGER0_ICNT2 |
++         TRANSFER_EVENT_ICNT2;
++   else if (transfer->triggered)
+       record->words[TRANSFER_WORD_FLAGS] |=
+          TRANSFER_TRIGGER0_GLOBAL0 | TRANSFER_TRIGGER0_WHOLE;
+ 
+-   record->words[TRANSFER_WORD_FLAGS] |= TRANSFER_SUPPRESS_EVENT;
++   if (transfer->tiles <= 1u)
++      record->words[TRANSFER_WORD_FLAGS] |= TRANSFER_SUPPRESS_EVENT;
+ 
+-   if (runs == 1u) {
++   if (transfer->tiles > 1u) {
++      assert(runs == 1u);
++      record->words[TRANSFER_WORD_ICNT01] =
++         pack_counts(transfer->row_size, transfer->rows);
++      record->words[TRANSFER_WORD_ICNT23] = pack_counts(transfer->tiles, 1);
++      record->words[TRANSFER_WORD_DIM1] = source->row_pitch;
++      record->words[TRANSFER_WORD_DDIM1] = destination->row_pitch;
++      record->words[TRANSFER_WORD_DIM2] = source->tile_step;
++      record->words[TRANSFER_WORD_DDIM2] = destination->tile_step;
++   } else if (runs == 1u) {
+       record->words[TRANSFER_WORD_ICNT01] =
+          pack_counts(transfer->row_size, transfer->rows);
+       record->words[TRANSFER_WORD_ICNT23] = pack_counts(1, 1);
+@@ -190,6 +206,9 @@ count_triggered_records(const struct thames_subgraph *subgraph)
+ 
+       if (operation->conv.panel.triggered)
+          count++;
++
++      if (operation->conv.tile.triggered)
++         count++;
+    }
+ 
+    return count;
+@@ -232,6 +251,15 @@ gather_records(struct thames_subgraph *subgraph, unsigned count,
+          continue;
+       }
+ 
++      if (operation->conv.tile.transferred && !operation->conv.tile.triggered) {
++         struct planned_record record = {
++            .operation = at,
++            .channel = operation->conv.tile.channel,
++         };
++
++         util_dynarray_append(records, record);
++      }
++
+       if (operation->conv.panel.triggered) {
+          const struct planned_record record =
+             plan_record(subgraph, count, at, records, planned++);
+@@ -241,6 +269,15 @@ gather_records(struct thames_subgraph *subgraph, unsigned count,
+          operation->conv.panel.group_start = record.group_start;
+       }
+ 
++      if (operation->conv.tile.triggered) {
++         const struct planned_record record =
++            plan_record(subgraph, count, at, records, planned++);
++
++         operation->conv.tile.channel = record.channel;
++         operation->conv.tile.queued_behind = record.queued_behind;
++         operation->conv.tile.group_start = record.group_start;
++      }
++
+       at++;
+    }
+ }
+diff --git a/src/gallium/drivers/thames/thames_transfer.h b/src/gallium/drivers/thames/thames_transfer.h
+index 95cd43a..df2c1db 100644
+--- a/src/gallium/drivers/thames/thames_transfer.h
++++ b/src/gallium/drivers/thames/thames_transfer.h
+@@ -21,6 +21,7 @@ struct thames_transfer_side {
+    enum thames_region region;
+    unsigned offset;
+    unsigned row_pitch;
++   unsigned tile_step;
+ };
+ 
+ struct thames_transfer {
+@@ -28,6 +29,7 @@ struct thames_transfer {
+    struct thames_transfer_side destination;
+    unsigned row_size;
+    unsigned rows;
++   unsigned tiles;
+    unsigned channel;
+    bool triggered;
+    bool group_start;
+-- 
+2.55.0
+

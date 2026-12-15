@@ -1,0 +1,508 @@
+From d73d5664930837cca5fc93e3270de52a4520bf06 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 27/59] thames: Pack weights, biases and scales for the
+ pointwise conv kernel
+
+Reorder the weights, calculate each bias for accumulation after
+requantization, and pack the scales for requantization.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |   5 +
+ .../drivers/thames/codegen/thames_coefs.c     | 127 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_coefs.h     |  47 +++++++
+ .../thames/codegen/thames_conv_coefs.c        | 106 +++++++++++++++
+ .../drivers/thames/codegen/thames_conv_priv.h |   2 +
+ .../thames/codegen/thames_conv_schedule.c     |  17 +++
+ src/gallium/drivers/thames/meson.build        |   2 +
+ src/gallium/drivers/thames/thames_device.c    |   1 +
+ src/gallium/drivers/thames/thames_device.h    |   2 +
+ src/gallium/drivers/thames/thames_lower.c     |   5 +
+ src/gallium/drivers/thames/thames_operation.h |  17 +++
+ 11 files changed, 331 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_coefs.c
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_coefs.h
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 9a41e1a..44133a9 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -63,6 +63,11 @@ bool thames_conv_schedule(const struct thames_core_info *core_info,
+                           const struct thames_tensor *input,
+                           const struct thames_tensor *output);
+ 
++void thames_conv_build_coefs(struct thames_subgraph *subgraph,
++                             struct thames_operation *operation,
++                             const struct thames_tensor *input,
++                             const struct thames_tensor *output);
++
+ bool thames_add_is_supported(const struct pipe_ml_operation *operation);
+ 
+ void thames_add_calc_quant(struct thames_add *add,
+diff --git a/src/gallium/drivers/thames/codegen/thames_coefs.c b/src/gallium/drivers/thames/codegen/thames_coefs.c
+new file mode 100644
+index 0000000..7a08088
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_coefs.c
+@@ -0,0 +1,127 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <math.h>
++
++#include "pipe/p_state.h"
++
++#include "../thames_ml.h"
++#include "thames_coefs.h"
++
++static long
++thames_calc_scale_and_shift(double ratio, unsigned max_shift, unsigned *shift)
++{
++   unsigned shift_bits = 0;
++   double scaled = ratio;
++
++   while (shift_bits < max_shift && lround(scaled * 2.0) <= UINT8_MAX) {
++      scaled *= 2.0;
++      shift_bits++;
++   }
++
++   *shift = shift_bits;
++
++   return lround(scaled);
++}
++
++void
++thames_calc_lowest_terms(double ratio, unsigned max_shift, uint8_t *scale,
++                         uint8_t *shift)
++{
++   unsigned shift_bits;
++   long scaled = thames_calc_scale_and_shift(ratio, max_shift, &shift_bits);
++
++   assert(scaled >= 1 && scaled <= UINT8_MAX);
++
++   while (shift_bits > 0u && scaled > 0 && (scaled & 1l) == 0l) {
++      scaled >>= 1;
++      shift_bits--;
++   }
++
++   *scale = (uint8_t)scaled;
++   *shift = (uint8_t)shift_bits;
++}
++
++void
++thames_calc_requants(const struct thames_subgraph *subgraph,
++                     struct thames_channel_requant *requants, unsigned channels,
++                     const struct pipe_tensor *weights,
++                     const struct thames_tensor *input,
++                     const struct thames_tensor *output)
++{
++   const unsigned max_shift = thames_subgraph_get_core_info(subgraph)->max_shift;
++
++   for (unsigned channel = 0; channel < channels; channel++) {
++      struct thames_channel_requant *requant = &requants[channel];
++      double weight_scale;
++      double ratio;
++
++      if (weights->scales)
++         requant->weight_scale = weights->scales[channel];
++      else
++         requant->weight_scale = weights->scale;
++
++      weight_scale = requant->weight_scale;
++      ratio = (double)input->scale * weight_scale / (double)output->scale;
++      thames_calc_lowest_terms(ratio, max_shift, &requant->scale, &requant->shift);
++   }
++}
++
++int32_t
++thames_calc_weight_sum(const struct pipe_tensor *weights, bool depthwise,
++                       unsigned channel)
++{
++   const int8_t *taps = (const int8_t *)weights->data;
++   const unsigned window = weights->dims[1] * weights->dims[2];
++   const unsigned channel_taps = window * weights->dims[3];
++   int32_t sum = 0;
++
++   if (!taps)
++      return 0;
++
++   if (depthwise) {
++      for (unsigned tap = 0; tap < window; tap++)
++         sum += taps[tap * weights->dims[3] + channel];
++   } else {
++      for (unsigned tap = 0; tap < channel_taps; tap++)
++         sum += taps[channel * channel_taps + tap];
++   }
++
++   return sum;
++}
++
++double
++thames_calc_channel_folded_bias(int32_t quantized_bias, int input_zero_point,
++                                int output_zero_point, float input_scale,
++                                float output_scale, float weight_scale,
++                                int32_t weight_sum)
++{
++   const double output_offset = (double)output_zero_point * (double)output_scale;
++   const double bias_scale = (double)input_scale * (double)weight_scale;
++   const double real_bias = (double)quantized_bias * bias_scale;
++   const double input_offset = (double)input_zero_point * (double)weight_sum;
++
++   return round((real_bias + output_offset) / bias_scale) - input_offset;
++}
++
++void
++thames_calc_folded_bias(unsigned channels, const int32_t *quantized_bias,
++                        int input_zero_point, int output_zero_point,
++                        float input_scale, float output_scale,
++                        const struct thames_channel_requant *requants,
++                        const struct pipe_tensor *weights, bool depthwise,
++                        int32_t *folded_bias)
++{
++   for (unsigned channel = 0; channel < channels; channel++) {
++      folded_bias[channel] = (int32_t)
++         thames_calc_channel_folded_bias(quantized_bias[channel], input_zero_point,
++                                         output_zero_point, input_scale,
++                                         output_scale,
++                                         requants[channel].weight_scale,
++                                         thames_calc_weight_sum(weights, depthwise,
++                                                                channel));
++   }
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_coefs.h b/src/gallium/drivers/thames/codegen/thames_coefs.h
+new file mode 100644
+index 0000000..ffd7d3e
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_coefs.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_COEFS_H
++#define THAMES_COEFS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct pipe_tensor;
++struct thames_subgraph;
++struct thames_tensor;
++
++struct thames_channel_requant {
++   uint8_t scale;
++   uint8_t shift;
++   float weight_scale;
++};
++
++void thames_calc_lowest_terms(double ratio, unsigned max_shift, uint8_t *scale,
++                              uint8_t *shift);
++
++void thames_calc_requants(const struct thames_subgraph *subgraph,
++                          struct thames_channel_requant *requants,
++                          unsigned channels, const struct pipe_tensor *weights,
++                          const struct thames_tensor *input,
++                          const struct thames_tensor *output);
++
++int32_t thames_calc_weight_sum(const struct pipe_tensor *weights, bool depthwise,
++                               unsigned channel);
++
++double thames_calc_channel_folded_bias(int32_t quantized_bias,
++                                       int input_zero_point,
++                                       int output_zero_point,
++                                       float input_scale, float output_scale,
++                                       float weight_scale, int32_t weight_sum);
++
++void thames_calc_folded_bias(unsigned channels, const int32_t *quantized_bias,
++                             int input_zero_point, int output_zero_point,
++                             float input_scale, float output_scale,
++                             const struct thames_channel_requant *requants,
++                             const struct pipe_tensor *weights, bool depthwise,
++                             int32_t *folded_bias);
++
++#endif /* THAMES_COEFS_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_coefs.c b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+new file mode 100644
+index 0000000..8771d02
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_conv_coefs.c
+@@ -0,0 +1,106 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "pipe/p_state.h"
++
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++#include "thames_coefs.h"
++#include "thames_conv_priv.h"
++
++static void
++build_panel(struct thames_subgraph *subgraph, const struct thames_operation *operation)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const int8_t *taps = (const int8_t *)conv->coefs.weights->data;
++   int8_t *panel = (int8_t *)(subgraph->constants_data + conv->coefs.weights_offset);
++
++   for (unsigned channel = 0; channel < operation->ofm.channels; channel++) {
++      const int8_t *source = taps + channel * operation->ifm.channels;
++      int8_t *row = panel + channel * conv->panel_pitch;
++
++      memcpy(row, source, operation->ifm.channels);
++   }
++}
++
++static void
++build_bias_table(struct thames_subgraph *subgraph,
++                 const struct thames_operation *operation,
++                 const int32_t *folded_bias)
++{
++   const struct thames_conv *conv = &operation->conv;
++   uint8_t *data = subgraph->constants_data + conv->coefs.bias_offset;
++   int32_t *bias_table = (int32_t *)data;
++
++   for (unsigned group = 0; group < conv->channel_groups; group++) {
++      const int32_t *source = folded_bias + group * THAMES_CONV_BANK_ROWS;
++      int32_t *row = bias_table + group * CONV_BIAS_ROW;
++
++      memcpy(row, source, THAMES_CONV_BANK_ROWS * sizeof(int32_t));
++   }
++}
++
++static void
++build_scale_table(struct thames_subgraph *subgraph,
++                  const struct thames_operation *operation,
++                  const struct thames_channel_requant *requants)
++{
++   uint8_t *scales = subgraph->constants_data + operation->conv.coefs.scale_offset;
++   uint8_t *shifts = subgraph->constants_data + operation->conv.coefs.shift_offset;
++
++   for (unsigned channel = 0; channel < operation->ofm.channels; channel++) {
++      scales[channel] = requants[channel].scale;
++      shifts[channel] = requants[channel].shift;
++   }
++}
++
++void
++thames_conv_build_coefs(struct thames_subgraph *subgraph,
++                        struct thames_operation *operation,
++                        const struct thames_tensor *input,
++                        const struct thames_tensor *output)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned bias_row_size = CONV_BIAS_ROW * (unsigned)sizeof(int32_t);
++   const unsigned bias_table_size = conv->channel_groups * bias_row_size;
++   const unsigned scale_table_size = 2u * operation->ofm.channels;
++   const int32_t *quantized_bias = (const int32_t *)conv->coefs.bias->data;
++   struct thames_channel_requant *requants;
++   int32_t *folded_bias;
++
++   assert(conv->coefs.weights->data);
++   assert(conv->coefs.weights->zero_point == 0);
++   assert(conv->coefs.weights->dims[0] == operation->ofm.channels);
++   assert(conv->coefs.weights->dims[3] == operation->ifm.channels);
++   assert(conv->coefs.bias->data);
++   assert(conv->coefs.bias->type_size == sizeof(int32_t));
++
++   conv->coefs.weights_offset = thames_allocate_constants(subgraph, conv->panel_size, THAMES_VECTOR_SIZE);
++   conv->coefs.bias_offset = thames_allocate_constants(subgraph, bias_table_size, THAMES_VECTOR_SIZE);
++   conv->coefs.scale_offset = thames_allocate_constants(subgraph, scale_table_size, THAMES_VECTOR_SIZE);
++   conv->coefs.shift_offset = conv->coefs.scale_offset + operation->ofm.channels;
++
++   requants = calloc(conv->panel_rows, sizeof(*requants));
++   folded_bias = calloc(conv->panel_rows, sizeof(*folded_bias));
++
++   build_panel(subgraph, operation);
++   thames_calc_requants(subgraph, requants, operation->ofm.channels, conv->coefs.weights,
++                        input, output);
++
++   thames_calc_folded_bias(operation->ofm.channels, quantized_bias,
++                           input->zero_point, output->zero_point, input->scale,
++                           output->scale, requants, conv->coefs.weights,
++                           false, folded_bias);
++
++   build_bias_table(subgraph, operation, folded_bias);
++   build_scale_table(subgraph, operation, requants);
++
++   free(requants);
++   free(folded_bias);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index 2dff424..6d78cfd 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -15,6 +15,8 @@
+ #define THAMES_CONV_TILE_ALIGN 128u
+ #define THAMES_CONV_TILE_GUARD 128u
+ 
++#define CONV_BIAS_ROW THAMES_CONV_MMA_VECTOR
++
+ #define CONV_DRAIN_RECEIVES 16u
+ 
+ #define CONV_DRAIN_STORES  4u
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+index 864e5a9..8c3cfe9 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+@@ -11,6 +11,17 @@
+ #include "thames_codegen.h"
+ #include "thames_conv_priv.h"
+ 
++static unsigned
++calc_conv_panel_overread(const struct thames_conv *conv)
++{
++   const unsigned run = conv->input_banks * THAMES_CONV_MMA_VECTOR;
++
++   if (run > conv->panel_pitch)
++      return run - conv->panel_pitch;
++
++   return 0;
++}
++
+ static unsigned
+ calc_conv_pointwise_tile_pitch(unsigned plane_pixels, unsigned chunk_pixels)
+ {
+@@ -103,12 +114,18 @@ thames_conv_schedule(const struct thames_core_info *core_info,
+ {
+    struct thames_conv *conv = &operation->conv;
+    const unsigned plane_pixels = output->shape.height * output->shape.width;
++   unsigned panel_size;
+ 
+    conv->taps = conv->window.height * conv->window.width * operation->ifm.channels;
+ 
+    conv->input_banks = DIV_ROUND_UP(conv->taps, THAMES_CONV_BANK_ROWS);
+    conv->channel_groups = DIV_ROUND_UP(operation->ofm.channels, THAMES_CONV_BANK_ROWS);
+ 
++   conv->panel_rows = conv->channel_groups * THAMES_CONV_BANK_ROWS;
++   conv->panel_pitch = thames_calc_channel_pitch(conv->taps);
++   panel_size = conv->panel_rows * conv->panel_pitch + calc_conv_panel_overread(conv);
++   conv->panel_size = ALIGN_POT(panel_size, THAMES_VECTOR_SIZE);
++
+    assert(conv->padding.top == 0u && conv->padding.bottom == 0u);
+    assert(conv->padding.left == 0u && conv->padding.right == 0u);
+    return schedule_pointwise_chunks(core_info, operation, plane_pixels);
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 13195bb..ec43d0b 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -3,6 +3,8 @@
+ 
+ files_thames = files(
+   'codegen/thames_add.c',
++  'codegen/thames_coefs.c',
++  'codegen/thames_conv_coefs.c',
+   'codegen/thames_conv_schedule.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index dd28667..3cb4975 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -424,6 +424,7 @@ static const struct thames_core_info thames_core_infos[] = {
+       .l2_main_dsp_va = 0x7e000000u,
+       .conv_tile_budget = 222u * 1024u,
+       .clock_mhz = 1000u,
++      .max_shift = 40u,
+    },
+ };
+ 
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index 821515e..d248f18 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -49,6 +49,8 @@ struct thames_core_info {
+    unsigned conv_tile_budget;
+ 
+    unsigned clock_mhz;
++
++   unsigned max_shift;
+ };
+ 
+ struct thames_ml_device {
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index c3af6ba..d1b76dd 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -342,6 +342,9 @@ copy_conv_shape(struct thames_operation *operation,
+ {
+    const struct pipe_tensor *pweights = poperation->conv.weight_tensor;
+ 
++   operation->conv.coefs.weights = pweights;
++   operation->conv.coefs.bias = poperation->conv.bias_tensor;
++
+    operation->conv.window.height = pweights->dims[1];
+    operation->conv.window.width = pweights->dims[2];
+    operation->conv.padding.top = poperation->conv.padding_top;
+@@ -387,6 +390,8 @@ lower_conv(struct thames_subgraph *subgraph,
+ 
+    operation.scratch_size = conv->tile.range.size;
+ 
++   thames_conv_build_coefs(subgraph, &operation, input, output);
++
+    util_dynarray_append(&subgraph->operations, operation);
+ }
+ 
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index f79f38c..9e5907e 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -9,6 +9,8 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++struct pipe_tensor;
++
+ enum thames_layout {
+    THAMES_LAYOUT_NHWC,
+    THAMES_LAYOUT_NCHW,
+@@ -78,6 +80,16 @@ struct thames_padding {
+    unsigned right;
+ };
+ 
++struct thames_coefs {
++   const struct pipe_tensor *weights;
++   const struct pipe_tensor *bias;
++
++   unsigned weights_offset;
++   unsigned bias_offset;
++   unsigned scale_offset;
++   unsigned shift_offset;
++};
++
+ struct thames_block {
+    struct thames_address_range range;
+ };
+@@ -85,6 +97,7 @@ struct thames_block {
+ struct thames_conv {
+    struct thames_window window;
+    struct thames_padding padding;
++   struct thames_coefs coefs;
+ 
+    struct thames_block tile;
+ 
+@@ -93,6 +106,10 @@ struct thames_conv {
+    unsigned input_banks;
+    unsigned channel_groups;
+ 
++   unsigned panel_pitch;
++   unsigned panel_rows;
++   unsigned panel_size;
++
+    unsigned chunk_pixels;
+    unsigned full_chunks;
+    unsigned remainder_pixels;
+-- 
+2.55.0
+

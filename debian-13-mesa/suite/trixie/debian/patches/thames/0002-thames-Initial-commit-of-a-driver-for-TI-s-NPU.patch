@@ -1,0 +1,1695 @@
+From f9b75ade7b4570e99ae081039ad2120c1c1d717a Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:44 +0200
+Subject: [PATCH 02/59] thames: Initial commit of a driver for TI's NPU
+
+Adds the skeleton of a Gallium driver for the NPU embedded in Texas
+Instruments' J722S and similar SoCs, along with its DRM winsys.
+
+Generated-by: LLM
+---
+ .clang-format-include                         |   1 +
+ include/drm-uapi/thames_accel.h               | 820 ++++++++++++++++++
+ meson.build                                   |   3 +-
+ meson.options                                 |   2 +-
+ src/gallium/drivers/thames/.clang-format      |   2 +
+ .../drivers/thames/ci/thames-j722s-fails.txt  |   0
+ .../drivers/thames/ci/thames-j722s-flakes.txt |   0
+ .../drivers/thames/ci/thames-j722s-skips.txt  |   0
+ src/gallium/drivers/thames/meson.build        |  22 +
+ src/gallium/drivers/thames/thames_device.c    | 432 +++++++++
+ src/gallium/drivers/thames/thames_device.h    |  96 ++
+ src/gallium/drivers/thames/thames_ml.c        |  50 ++
+ src/gallium/drivers/thames/thames_ml.h        |  33 +
+ src/gallium/meson.build                       |   6 +
+ src/gallium/winsys/thames/drm/meson.build     |  13 +
+ .../winsys/thames/drm/thames_drm_public.h     |  17 +
+ .../winsys/thames/drm/thames_drm_winsys.c     |  33 +
+ 17 files changed, 1528 insertions(+), 2 deletions(-)
+ create mode 100644 include/drm-uapi/thames_accel.h
+ create mode 100644 src/gallium/drivers/thames/.clang-format
+ create mode 100644 src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+ create mode 100644 src/gallium/drivers/thames/ci/thames-j722s-flakes.txt
+ create mode 100644 src/gallium/drivers/thames/ci/thames-j722s-skips.txt
+ create mode 100644 src/gallium/drivers/thames/meson.build
+ create mode 100644 src/gallium/drivers/thames/thames_device.c
+ create mode 100644 src/gallium/drivers/thames/thames_device.h
+ create mode 100644 src/gallium/drivers/thames/thames_ml.c
+ create mode 100644 src/gallium/drivers/thames/thames_ml.h
+ create mode 100644 src/gallium/winsys/thames/drm/meson.build
+ create mode 100644 src/gallium/winsys/thames/drm/thames_drm_public.h
+ create mode 100644 src/gallium/winsys/thames/drm/thames_drm_winsys.c
+
+diff --git a/.clang-format-include b/.clang-format-include
+index d4696ee..6d6e1bc 100644
+--- a/.clang-format-include
++++ b/.clang-format-include
+@@ -5,6 +5,7 @@ src/gallium/drivers/ethosu/**/*
+ src/gallium/drivers/i915
+ src/gallium/drivers/r300/compiler/*
+ src/gallium/drivers/rocket/**/*
++src/gallium/drivers/thames/**/*
+ src/gallium/targets/teflon/**/*
+ src/gallium/frontends/teflon/**/*
+ src/amd/vulkan/**/*
+diff --git a/include/drm-uapi/thames_accel.h b/include/drm-uapi/thames_accel.h
+new file mode 100644
+index 0000000..74d340f
+--- /dev/null
++++ b/include/drm-uapi/thames_accel.h
+@@ -0,0 +1,820 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright (C) 2026 Texas Instruments Incorporated - https://www.ti.com/ */
++#ifndef _THAMES_DRM_H_
++#define _THAMES_DRM_H_
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/**
++ * DOC: Terms
++ *
++ * Context: one client's address space on the DSP, a page table and the
++ * buffers bound in it; a fault belongs to a Context, isolation is between
++ * Contexts.
++ *
++ * Kernel: the compiled program a Job runs on a DSP core; never the Linux
++ * kernel, which is "the kernel driver" here.
++ *
++ * Job: an object a client creates once and submits any number of times:
++ * one Kernel with its parameters and its transfers.
++ *
++ * Ring: a core's queue of submitted Jobs, one entry each, run in order.
++ *
++ * Fence: the completion of a submitted Job, a dma-fence the kernel driver
++ * signals when the Job ends, with an error when the Job failed.
++ *
++ * DRU: the Data Routing Unit, the DMA engine a Job's transfers program;
++ * it addresses physical memory, not a Context.
++ *
++ * Dispatch: the Job type that runs a Kernel with its transfers, the only
++ * type.
++ */
++
++/**
++ * DOC: IOCTL IDs
++ *
++ * enum drm_thames_ioctl_id - IOCTL IDs
++ *
++ * Place new ioctls at the end, don't re-order, don't replace or remove entries.
++ *
++ * These IDs are not meant to be used directly. Use the DRM_IOCTL_THAMES_xxx
++ * definitions instead.
++ */
++enum drm_thames_ioctl_id {
++	/** @DRM_THAMES_BO_CREATE: Create a buffer object. */
++	DRM_THAMES_BO_CREATE,
++
++	/**
++	 * @DRM_THAMES_BO_MMAP_OFFSET: Get the file offset to pass to
++	 * mmap to map a GEM object.
++	 */
++	DRM_THAMES_BO_MMAP_OFFSET,
++
++	/** @DRM_THAMES_BO_PREP: Prepare a BO for CPU access after DSP writes. */
++	DRM_THAMES_BO_PREP,
++
++	/** @DRM_THAMES_BO_FINI: Finish CPU access and prepare BO for DSP access. */
++	DRM_THAMES_BO_FINI,
++
++	/** @DRM_THAMES_DEV_QUERY: Query the device's capabilities. */
++	DRM_THAMES_DEV_QUERY,
++
++	/** @DRM_THAMES_JOB_CREATE: Validate a Dispatch once into a Job. */
++	DRM_THAMES_JOB_CREATE,
++
++	/** @DRM_THAMES_JOB_SUBMIT: Run created Jobs once, in order. */
++	DRM_THAMES_JOB_SUBMIT,
++
++	/** @DRM_THAMES_JOB_DESTROY: Release a Job and the buffers it holds. */
++	DRM_THAMES_JOB_DESTROY,
++
++	/**
++	 * @DRM_THAMES_BO_BIND: Bind buffers into the file's Context at the
++	 * addresses the client chooses, or unbind them.
++	 */
++	DRM_THAMES_BO_BIND,
++};
++
++/**
++ * DOC: IOCTL arguments
++ */
++
++/**
++ * enum drm_thames_bo_flags - Buffer object flags, passed at creation time.
++ *
++ * A buffer with neither permission flag is user read-write and execute-never;
++ * DRM_THAMES_BO_CONTIGUOUS chooses the backing, not the permissions.
++ */
++enum drm_thames_bo_flags {
++	/**
++	 * @DRM_THAMES_BO_READ_ONLY: Mapped user read-only in the Context.  For
++	 * the params, the coefficients and the constants, so that a Kernel
++	 * cannot alter the inputs of a Job's next run.
++	 */
++	DRM_THAMES_BO_READ_ONLY = 1 << 0,
++
++	/**
++	 * @DRM_THAMES_BO_EXECUTABLE: Mapped user read-execute and not
++	 * writable.  Required of a Job's program.
++	 */
++	DRM_THAMES_BO_EXECUTABLE = 1 << 1,
++
++	/**
++	 * @DRM_THAMES_BO_CONTIGUOUS: Backed by one physically contiguous
++	 * allocation, so that a transfer of a Job can name it.  For the buffers
++	 * a DRU transfer reads or writes; any other buffer is backed page by
++	 * page.  Its CPU mapping is write-combined, so reads through it are
++	 * slow.
++	 */
++	DRM_THAMES_BO_CONTIGUOUS = 1 << 2,
++};
++
++/**
++ * struct drm_thames_bo_create - Arguments passed to DRM_IOCTL_THAMES_BO_CREATE.
++ *
++ * Returns a handle and no address; the buffer is bound in no Context until
++ * DRM_IOCTL_THAMES_BO_BIND.
++ */
++struct drm_thames_bo_create {
++	/**
++	 * @size: Requested size for the object
++	 *
++	 * The (page-aligned) allocated size for the object will be returned.
++	 */
++	__u64 size;
++
++	/**
++	 * @handle: MBZ on input; returns the object's handle, which is nonzero.
++	 */
++	__u32 handle;
++
++	/** @flags: Combination of &enum drm_thames_bo_flags. */
++	__u32 flags;
++};
++
++/**
++ * struct drm_thames_bo_mmap_offset - Arguments passed to DRM_IOCTL_THAMES_BO_MMAP_OFFSET.
++ */
++struct drm_thames_bo_mmap_offset {
++	/** @handle: Handle of the object we want an mmap offset for. */
++	__u32 handle;
++
++	/** @pad: MBZ. */
++	__u32 pad;
++
++	/** @offset: The fake offset to use for subsequent mmap calls. */
++	__u64 offset;
++};
++
++/**
++ * struct drm_thames_bo_prep - ioctl argument for preparing a BO for CPU access.
++ *
++ * Waits for the DSP to be done with the buffer and invalidates the CPU caches,
++ * so that what the DSP wrote is visible to the CPU.  The DSP is not coherent
++ * with the CPU, and the wait and the cache invalidation are deliberately the
++ * same operation: userspace has no way of skipping the wait and keeping the
++ * invalidation, so a mapping is never handed out with stale cache lines.
++ * For a buffer created DRM_THAMES_BO_CONTIGUOUS there are no caches to
++ * invalidate, and the call only waits.
++ *
++ * Returns 0 once the buffer is ready for CPU access, -ETIMEDOUT if
++ * &drm_thames_bo_prep.timeout_ns passed before the DSP was done with it, or
++ * -EBUSY if that timestamp was not in the future at the call, 0 included, and
++ * the buffer is still in use.  It must never return -EAGAIN: userspace reaches
++ * this ioctl through drmIoctl(), which restarts on both -EINTR and -EAGAIN and
++ * would spin forever.
++ */
++struct drm_thames_bo_prep {
++	/** @handle: Handle of the buffer to prepare for CPU access. */
++	__u32 handle;
++
++	/** @reserved: MBZ. */
++	__u32 reserved;
++
++	/**
++	 * @timeout_ns: Absolute CLOCK_MONOTONIC timestamp at which the wait
++	 * gives up.  A timestamp in the past, 0 included, makes the ioctl
++	 * return without blocking.
++	 */
++	__s64 timeout_ns;
++};
++
++/**
++ * struct drm_thames_bo_fini - ioctl argument for finishing CPU access to a BO.
++ *
++ * Flushes the CPU caches, so that what the CPU wrote is visible to the DSP.
++ * Userspace has to call this after writing to a mapping and before the buffer
++ * is used by a Job, as the DSP is not coherent with the CPU.  For a buffer
++ * created DRM_THAMES_BO_CONTIGUOUS there are no caches to flush, and the
++ * call only orders the CPU's writes before the Job.
++ */
++struct drm_thames_bo_fini {
++	/** @handle: Handle of the buffer the CPU is done writing to. */
++	__u32 handle;
++
++	/** @reserved: MBZ. */
++	__u32 reserved;
++};
++
++/**
++ * struct drm_thames_obj_array - An array of versioned objects passed by pointer.
++ *
++ * The stride is the size of the object userspace was built against, so a
++ * structure can grow at its end under a minor bump.  A stride smaller than
++ * the kernel's size has the rest read as zero, down to the size the
++ * structure had when it entered the uAPI; a smaller stride is refused with
++ * -EINVAL.  A larger stride is accepted only if the bytes the kernel does
++ * not know are zero, and refused with -E2BIG otherwise.
++ */
++struct drm_thames_obj_array {
++	/** @stride: Size of one element in bytes. */
++	__u32 stride;
++
++	/** @count: Number of elements. */
++	__u32 count;
++
++	/** @array: User pointer to the first element. */
++	__u64 array;
++};
++
++/**
++ * struct drm_thames_range - A range of the Context's address space.
++ */
++struct drm_thames_range {
++	/** @dsp_va: Start of the range. */
++	__u64 dsp_va;
++
++	/** @size: Size of the range in bytes. */
++	__u64 size;
++};
++
++/**
++ * DOC: Bind operation flags
++ *
++ * - %DRM_THAMES_BIND_OP_UNBIND: Unbind the buffer from the Context instead
++ *   of binding it; &drm_thames_bind_op.dsp_va must be 0.
++ */
++#define DRM_THAMES_BIND_OP_UNBIND	(1 << 0)
++
++/**
++ * struct drm_thames_bind_op - One operation of DRM_IOCTL_THAMES_BO_BIND
++ *
++ * A bind maps the whole buffer at @dsp_va in every page table of the file's
++ * Context, with the permissions of its creation flags; an unbind removes the
++ * mapping.  A buffer is bound at most once in a Context, at one address, over
++ * no range another buffer is bound in.  A buffer shared through a dma-buf may
++ * be bound in each importing file's Context, each at its own address.
++ *
++ * Unbinding a buffer a submitted Job still reaches through the MMU is the
++ * client's error: the mapping goes at once, and until the Job ends it may
++ * fault in the client's own Context as on any other fault, or still reach the
++ * buffer's pages, which the kernel driver keeps until no Job of the Context
++ * can run.  A Job's transfers keep the buffers they reach, whether bound or
++ * not, until the Job is destroyed.  Closing the file's last handle to a bound
++ * buffer unbinds it.
++ *
++ * A bind fails with -EINVAL for a @dsp_va not page-aligned or a buffer not
++ * wholly inside &drm_thames_caps.dsp_va_range, -EBUSY for a buffer already
++ * bound in the Context and -ENOSPC for a range another buffer is bound in;
++ * an unbind of a buffer not bound fails with -EINVAL, and a handle that
++ * names no buffer with -ENOENT.
++ */
++struct drm_thames_bind_op {
++	/** @handle: The buffer. */
++	__u32 handle;
++
++	/**
++	 * @flags: 0 to bind the buffer at @dsp_va,
++	 * %DRM_THAMES_BIND_OP_UNBIND to unbind it.
++	 */
++	__u32 flags;
++
++	/**
++	 * @dsp_va: Where the buffer is bound in the DSP's address space,
++	 * page-aligned, the buffer wholly inside
++	 * &drm_thames_caps.dsp_va_range; 0 for an unbind.
++	 *
++	 * The address the core's MMU translates through the Context's page
++	 * table, the same on every core.  It is the number userspace embeds
++	 * in params and Kernel code.  It is neither the bus address the page
++	 * table entries hold nor the CPU address mmap returns.
++	 */
++	__u64 dsp_va;
++};
++
++/**
++ * struct drm_thames_bo_bind - Arguments passed to DRM_IOCTL_THAMES_BO_BIND
++ *
++ * The operations are applied in order and each is done when the call
++ * returns.  The call stops at the first operation that fails and returns its
++ * error; the operations before it hold, and @ops.count is set to their
++ * number.
++ */
++struct drm_thames_bo_bind {
++	/** @flags: MBZ. */
++	__u32 flags;
++
++	/** @pad: MBZ. */
++	__u32 pad;
++
++	/** @ops: Array of &struct drm_thames_bind_op, applied in order. */
++	struct drm_thames_obj_array ops;
++};
++
++/**
++ * enum drm_thames_dev_query_type - Query type
++ *
++ * Place new types at the end, don't re-order, don't remove or replace.
++ */
++enum drm_thames_dev_query_type {
++	/** @DRM_THAMES_DEV_QUERY_CAPS: The capability query, &drm_thames_caps. */
++	DRM_THAMES_DEV_QUERY_CAPS = 0,
++
++	/**
++	 * @DRM_THAMES_DEV_QUERY_JOB_FAULT: The fault record of a failed Job,
++	 * &drm_thames_job_fault.
++	 */
++	DRM_THAMES_DEV_QUERY_JOB_FAULT,
++};
++
++/**
++ * enum drm_thames_job_type - What a Job is
++ *
++ * A Job is one Dispatch, and a submission is an ordered array of Jobs.  Any
++ * other type is refused with -EINVAL at Job creation.
++ */
++enum drm_thames_job_type {
++	/** @DRM_THAMES_JOB_DISPATCH: Run a Kernel with its transfers. */
++	DRM_THAMES_JOB_DISPATCH = 0,
++};
++
++/**
++ * enum drm_thames_hardware_id - The hardware and firmware a core runs
++ *
++ * The key to the sizes, addresses and DRU limits the capability query does not
++ * carry.  They are fixed for an id: a firmware that changes them gets a new id.
++ */
++enum drm_thames_hardware_id {
++	/** @DRM_THAMES_HW_J722S_C7524: The C7524 cores of the J722S. */
++	DRM_THAMES_HW_J722S_C7524 = 1,
++};
++
++/**
++ * struct drm_thames_caps - The capability query
++ *
++ * The submit's limits are stated on &struct drm_thames_job_submit.
++ */
++struct drm_thames_caps {
++	/**
++	 * @hardware_id: The SoC and core the firmware was built for, one of
++	 * &enum drm_thames_hardware_id; the key to the facts of the hardware
++	 * the query does not carry.
++	 */
++	__u32 hardware_id;
++
++	/**
++	 * @max_transfers: The most transfers one Job may carry; 0 when the
++	 * kernel driver accepts no transfers.
++	 */
++	__u32 max_transfers;
++
++	/**
++	 * @transfer_types: The transfer record types the kernel driver accepts,
++	 * bit n for type n; 0 when it accepts none.
++	 */
++	__u32 transfer_types;
++
++	/** @pad: Zero. */
++	__u32 pad;
++
++	/**
++	 * @dsp_va_range: The span of the Context's address space the client
++	 * binds its buffers in with DRM_IOCTL_THAMES_BO_BIND.  @user_region is
++	 * above it.
++	 */
++	struct drm_thames_range dsp_va_range;
++
++	/**
++	 * @user_region: Where the kernel driver maps the Context's user stack
++	 * and save area, outside @dsp_va_range.
++	 */
++	struct drm_thames_range user_region;
++};
++
++/**
++ * enum drm_thames_fault_kind - The kind of a Job's fault
++ *
++ * The kind is what the firmware knows without decoding a register: what stopped
++ * the Job and whose mode it stopped in.
++ */
++enum drm_thames_fault_kind {
++	/**
++	 * @DRM_THAMES_FAULT_KERNEL: A Kernel took an exception in user mode.
++	 * The Context continues; the registers say why.
++	 */
++	DRM_THAMES_FAULT_KERNEL = 1,
++
++	/**
++	 * @DRM_THAMES_FAULT_FIRMWARE: The firmware took an exception in
++	 * supervisor mode while running this Job.  The kernel driver resets the
++	 * core and runs the other Jobs that were on its Ring again, on the same
++	 * fences.  Such a Job may have started before the reset, so its Kernel
++	 * may run twice, the second time from its start: a Kernel that reads
++	 * what it wrote in place must not rely on a single run.  When the reset
++	 * fails, the core goes offline and those Jobs fail with -ENODEV.
++	 */
++	DRM_THAMES_FAULT_FIRMWARE,
++
++	/**
++	 * @DRM_THAMES_FAULT_TIMEOUT: The device's Job timeout fired: the Kernel
++	 * ran longer than the driver lets a Kernel run and the device ended it,
++	 * or the Kernel returned with transfers still running and they did not
++	 * drain. The Context continues; NRP and NTSR say where the Kernel was,
++	 * and are 0 for transfers that did not drain.
++	 */
++	DRM_THAMES_FAULT_TIMEOUT,
++};
++
++/**
++ * enum drm_thames_fault_register - Index into &drm_thames_job_fault.registers
++ *
++ * The control registers the fault handler saves, by the names SPRUIP0 gives
++ * them.  A register another core generation reports is appended here and at the
++ * end of &drm_thames_job_fault.registers, which the query's size convention
++ * lets grow; a register the firmware did not save reads 0.
++ */
++enum drm_thames_fault_register {
++	/** @DRM_THAMES_REG_IERR: Internal exception report register. */
++	DRM_THAMES_REG_IERR = 0,
++
++	/** @DRM_THAMES_REG_IEAR: Internal exception address register. */
++	DRM_THAMES_REG_IEAR,
++
++	/** @DRM_THAMES_REG_IESR: Internal exception status register. */
++	DRM_THAMES_REG_IESR,
++
++	/** @DRM_THAMES_REG_NRP: The return pointer saved at the exception, the faulting PC. */
++	DRM_THAMES_REG_NRP,
++
++	/** @DRM_THAMES_REG_NTSR: The task state register saved at the exception. */
++	DRM_THAMES_REG_NTSR,
++
++	/**
++	 * @DRM_THAMES_REG_SE0_FAR: Streaming engine 0's fault address register:
++	 * the virtual address of the earliest fault on stream 0, 128-byte
++	 * aligned; 0 when no stream has faulted since one last closed, or the
++	 * engine could not capture the address.
++	 */
++	DRM_THAMES_REG_SE0_FAR,
++
++	/**
++	 * @DRM_THAMES_REG_SE0_FSR: Streaming engine 0's fault status register:
++	 * bit 12 ERROR and a 12-bit syndrome below it, SPRUIP0 figures 3-139 to
++	 * 3-144.
++	 */
++	DRM_THAMES_REG_SE0_FSR,
++
++	/**
++	 * @DRM_THAMES_REG_SE1_FAR: Streaming engine 1's fault address register:
++	 * the virtual address of the earliest fault on stream 1, 128-byte
++	 * aligned; 0 when no stream has faulted since one last closed, or the
++	 * engine could not capture the address.
++	 */
++	DRM_THAMES_REG_SE1_FAR,
++
++	/**
++	 * @DRM_THAMES_REG_SE1_FSR: Streaming engine 1's fault status register:
++	 * bit 12 ERROR and a 12-bit syndrome below it, SPRUIP0 figures 3-139 to
++	 * 3-144.
++	 */
++	DRM_THAMES_REG_SE1_FSR,
++};
++
++#define DRM_THAMES_FAULT_REGISTERS	9
++
++/**
++ * struct drm_thames_job_fault - Argument of DRM_THAMES_DEV_QUERY_JOB_FAULT
++ *
++ * The fault the device reported for the Job's last failed submission, with
++ * the saved registers raw, for userspace to decode.  Every kind counts
++ * towards the Context's ban.  The record is cleared whenever the Job is
++ * submitted, a refused submit call not counting, and set when a submission
++ * of it fails with a fault.  The query returns -ENOENT while the record is
++ * clear or when @job names no Job, and -EINVAL when
++ * &drm_thames_dev_query.size does not cover @job.  A client that submits a
++ * Job again before its last submission completed may read the earlier
++ * one's record.
++ */
++struct drm_thames_job_fault {
++	/** @job: Handle of the Job, input. */
++	__u32 job;
++
++	/** @kind: One of &enum drm_thames_fault_kind. */
++	__u32 kind;
++
++	/**
++	 * @registers: The saved control registers, indexed by
++	 * &enum drm_thames_fault_register.  For a timeout only NRP, NTSR and the
++	 * four stream registers, the Kernel's PC and TSR and the streams' state
++	 * when the timer interrupted it; every register is 0 when the timeout
++	 * is transfers that did not drain after the Kernel returned.
++	 */
++	__u64 registers[DRM_THAMES_FAULT_REGISTERS];
++};
++
++/**
++ * struct drm_thames_dev_query - Arguments passed to DRM_IOCTL_THAMES_DEV_QUERY
++ */
++struct drm_thames_dev_query {
++	/** @type: One of &enum drm_thames_dev_query_type. */
++	__u32 type;
++
++	/**
++	 * @size: Size of the structure at @pointer.
++	 *
++	 * With @pointer NULL the driver writes the structure's size here and
++	 * copies nothing.  Otherwise it copies min(@size, its own size) bytes
++	 * and writes the count copied.
++	 */
++	__u32 size;
++
++	/** @pointer: User pointer to the query type's structure. */
++	__u64 pointer;
++};
++
++/*
++ * Starts a new transfer group.  The transfers are cut into groups, in array
++ * order: the first group starts at the first transfer, each later group at a
++ * transfer carrying this flag, and a Job without the flag is one group.  The
++ * firmware submits the first group before it enters the Kernel, and each
++ * later group, whole, when the Kernel asks for it with system call 2 (see
++ * &struct drm_thames_job_create).  The flag on the first transfer, or a group
++ * holding more transfers on one channel than the channel queue depth of
++ * &drm_thames_caps.hardware_id, is refused with -EINVAL.
++ */
++#define DRM_THAMES_TRANSFER_GROUP	(1 << 0)
++
++/**
++ * struct drm_thames_transfer - One DRU transfer of a Job
++ *
++ * @words is a K3 DMA transfer record as the DRU takes it (SPRUIL1D 10.4.3.3,
++ * Table 10-63 for type 15), with its source and destination address fields
++ * holding a dsp_va of the Context.  &drm_thames_caps.transfer_types names
++ * the record types the kernel accepts; type 8, the 4D block move, is the
++ * only one.  A type 8 record walks both sides with the same counts, each
++ * with its own strides; words 14 and 15 are reserved in it and must be
++ * zero.
++ *
++ * The kernel computes the byte footprint of each side from the counts and
++ * strides, and refuses with -EINVAL any type, flag or mode whose footprint
++ * it cannot bound: a trigger other than global trigger 0, a nonzero format
++ * word, a zero count, and the indirect-address flags, which would let a
++ * record fetch addresses the kernel never checked.  A Kernel raises global
++ * trigger 0 and polls its channels through the DRU's real-time page, which
++ * every Context maps user read-write at the address the hardware fixes and
++ * which reaches the channels of the core the Job runs on.  The record's own
++ * flags say which loop level the trigger advances; a record with no
++ * trigger runs to completion once submitted.
++ *
++ * A side addresses either a span of one buffer bound in the Context, or a
++ * span of the L2 main or auxiliary aperture at the addresses the hardware
++ * fixes, which reaches the L2 of the core the Job runs on.  The buffer must
++ * have been created DRM_THAMES_BO_CONTIGUOUS, as the DRU walks physical
++ * addresses linearly and only such a buffer is one physical run, and a
++ * destination buffer must not have been created DRM_THAMES_BO_READ_ONLY or
++ * DRM_THAMES_BO_EXECUTABLE.  A side that breaks either rule, or that is
++ * not wholly inside one buffer or aperture, is refused with -EFAULT.
++ *
++ * The kernel translates both addresses once, at Job creation.  The firmware
++ * submits the groups as DRM_THAMES_TRANSFER_GROUP describes, and waits for
++ * the channels to drain after the Kernel returns, before the Job's fence
++ * signals.  The Job holds a reference on each buffer a transfer resolves
++ * to until the Job is destroyed and its last submission has completed.  No
++ * list names these buffers: the read and write lists of
++ * &drm_thames_job_submit are for synchronisation alone.
++ */
++struct drm_thames_transfer {
++	/**
++	 * @channel: The DRU channel this transfer queues on, below the DRU
++	 * channel count of &drm_thames_caps.hardware_id.
++	 */
++	__u32 channel;
++
++	/** @flags: DRM_THAMES_TRANSFER_* bits; others MBZ. */
++	__u32 flags;
++
++	/** @words: The transfer record, sixteen 32-bit words, flags first. */
++	__u32 words[16];
++};
++
++/**
++ * struct drm_thames_job_create - Arguments passed to DRM_IOCTL_THAMES_JOB_CREATE
++ *
++ * Once per Dispatch: the transfers are copied, each checked and translated, a
++ * reference taken on the program, the params and every buffer a transfer
++ * resolves to so the translation holds for the Job's life, and a handle
++ * returned.  The buffers the Kernel reads and writes are named at each
++ * submit, in &drm_thames_job_submit.
++ *
++ * The firmware enters the Kernel at the start of the program buffer as a C
++ * function taking one argument, the params' address; the value it returns
++ * is ignored:
++ *
++ *	int kernel(void *params);
++ *
++ * That is the whole of what the kernel and the firmware know.  The Kernel finds
++ * everything else, its inputs, outputs, constants, grid and status buffer,
++ * through params, whose layout is private to the userspace driver that emitted
++ * the Kernel.  The program must have been created DRM_THAMES_BO_EXECUTABLE,
++ * and the program and the params must be bound in the Context; otherwise the
++ * call fails with -EINVAL, and with -ENOENT for a handle that names no
++ * buffer.  The Job keeps the two addresses they are bound at when it is
++ * created, and every submission runs the Kernel at them.
++ *
++ * A Kernel asks for its Job's next transfer group with system call 2 (the
++ * SYSCALL instruction with 2, no argument).  The call returns to the
++ * instruction after it with every register kept but A0-A3 and RP.  The firmware
++ * submits the group only if the Job has one left and every channel the group
++ * uses has no transfer queued or running; otherwise it fails the Job, writing
++ * none of the group's transfers.  A Kernel waits for the tile event of its
++ * channels' DRU records with system call 3.
++ */
++struct drm_thames_job_create {
++	/** @type: One of &enum drm_thames_job_type. */
++	__u32 type;
++
++	/** @flags: MBZ. */
++	__u32 flags;
++
++	/** @program: Handle of the buffer holding the Kernel. */
++	__u32 program;
++
++	/** @params: Handle of the params buffer. */
++	__u32 params;
++
++	/**
++	 * @transfers: Array of &struct drm_thames_transfer, the DRU records
++	 * the compiler scheduled for this Kernel; may be empty.
++	 */
++	struct drm_thames_obj_array transfers;
++
++	/** @handle: Returned handle of the Job.  Job handles are nonzero. */
++	__u32 handle;
++
++	/** @pad: MBZ. */
++	__u32 pad;
++};
++
++/**
++ * DOC: Sync operation flags
++ *
++ * The low byte of &drm_thames_sync_op.flags is the handle type, bit 31 the
++ * direction; every other bit is MBZ.
++ *
++ * The one op accepted is a timeline sync object signalled,
++ * %DRM_THAMES_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ |
++ * %DRM_THAMES_SYNC_OP_SIGNAL, at a nonzero point; any other op is refused
++ * with -EINVAL, and a handle that names no sync object with -ENOENT.
++ * Handle type 0, a binary sync object, and a clear bit 31, a wait, are
++ * reserved.
++ *
++ * - %DRM_THAMES_SYNC_OP_HANDLE_TYPE_MASK: The bits of the handle type.
++ * - %DRM_THAMES_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ: A timeline sync
++ *   object, at the point &drm_thames_sync_op.timeline_value.
++ * - %DRM_THAMES_SYNC_OP_SIGNAL: The call's last Job's finished fence is
++ *   added to the timeline at the point.
++ */
++#define DRM_THAMES_SYNC_OP_HANDLE_TYPE_MASK		0xff
++#define DRM_THAMES_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ	1
++#define DRM_THAMES_SYNC_OP_SIGNAL			(1u << 31)
++
++/**
++ * struct drm_thames_sync_op - One signal of a submit call
++ */
++struct drm_thames_sync_op {
++	/**
++	 * @flags: %DRM_THAMES_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ |
++	 * %DRM_THAMES_SYNC_OP_SIGNAL.
++	 */
++	__u32 flags;
++
++	/** @handle: A timeline sync object of the client. */
++	__u32 handle;
++
++	/**
++	 * @timeline_value: The point on the timeline sync object, nonzero.
++	 */
++	__u64 timeline_value;
++};
++
++/**
++ * struct drm_thames_job_submit - Arguments passed to DRM_IOCTL_THAMES_JOB_SUBMIT
++ *
++ * A submission is an ordered array of Jobs, so a sequence of Dispatches is
++ * one call.  The Jobs a client submits run in the order it submits them,
++ * across calls, and a Job submitted again while an earlier submission of
++ * it is in flight runs after that one.  Jobs of different clients have no
++ * order between them.
++ *
++ * The buffers the call's Jobs read and write are named here, one pair of
++ * lists per call.  They are for synchronisation alone: the first Job waits
++ * on the fences already on them, and the last Job's finished fence is
++ * added to them, with read usage on @read_handles and write usage on
++ * @write_handles, so DRM_IOCTL_THAMES_BO_PREP on a named buffer waits for
++ * the call's Jobs.  No flag turns either side off.  The call holds a
++ * reference on each buffer named until its last Job completes.
++ *
++ * The sync objects the call signals are named in @syncs.  Every op
++ * receives the call's last Job's finished fence, the same fence the listed
++ * buffers get; the call waits on no sync object.
++ *
++ * The call is all or nothing: a call that fails has submitted nothing and
++ * signals nothing.  It fails with -ENOENT for a Job, buffer or sync object
++ * handle that names nothing, -EALREADY for a buffer named twice in the two
++ * lists together, -EINVAL for an empty @jobs, a count over its limit, a
++ * nonzero MBZ field or a sync op other than the one accepted, and
++ * -ECANCELED once the Context is banned.
++ *
++ * A Job of the call that fails does not stop the ones after it: each later
++ * Job runs, and completes or fails on its own merits.  A failed Job's fence
++ * signals with -EIO when the device failed the Job, -ENODEV when its core
++ * was lost, and -ECANCELED when its Context was banned before it ran.  A
++ * Context is banned once too many of its recent Jobs have faulted.
++ */
++struct drm_thames_job_submit {
++	/** @flags: MBZ. */
++	__u32 flags;
++
++	/** @pad: MBZ. */
++	__u32 pad;
++
++	/**
++	 * @jobs: Array of __u32 Job handles, run in order.
++	 *
++	 * At least 1 and at most 256 Jobs.
++	 */
++	struct drm_thames_obj_array jobs;
++
++	/**
++	 * @read_handles: Array of __u32 handles of the buffers the Jobs read;
++	 * may be empty.
++	 *
++	 * At most 4096 handles in @read_handles and @write_handles together.
++	 */
++	struct drm_thames_obj_array read_handles;
++
++	/**
++	 * @write_handles: Array of __u32 handles of the buffers the Jobs write;
++	 * may be empty.  Counted with @read_handles.
++	 */
++	struct drm_thames_obj_array write_handles;
++
++	/**
++	 * @syncs: Array of &struct drm_thames_sync_op; may be empty.
++	 *
++	 * At most 64 ops.
++	 */
++	struct drm_thames_obj_array syncs;
++};
++
++/**
++ * struct drm_thames_job_destroy - Arguments passed to DRM_IOCTL_THAMES_JOB_DESTROY
++ *
++ * Releases the handle and returns at once; it does not wait for the Job's
++ * submissions.  A submission still in flight keeps the Job, its validated copy
++ * and the references on its buffers until it completes, and its fence signals
++ * as it would have.  The handle names nothing afterwards.
++ */
++struct drm_thames_job_destroy {
++	/** @handle: The Job. */
++	__u32 handle;
++
++	/** @pad: MBZ. */
++	__u32 pad;
++};
++
++/**
++ * DRM_IOCTL_THAMES() - Build a thames IOCTL number
++ * @__access: Access type. Must be R, W or RW.
++ * @__id: One of the DRM_THAMES_xxx id.
++ * @__type: Suffix of the type being passed to the IOCTL.
++ *
++ * Don't use this macro directly, use the DRM_IOCTL_THAMES_xxx
++ * values instead.
++ *
++ * Return: An IOCTL number to be passed to ioctl() from userspace.
++ */
++#define DRM_IOCTL_THAMES(__access, __id, __type) \
++	DRM_IO ## __access(DRM_COMMAND_BASE + DRM_THAMES_ ## __id, \
++			   struct drm_thames_ ## __type)
++
++enum {
++	DRM_IOCTL_THAMES_BO_CREATE =
++		DRM_IOCTL_THAMES(WR, BO_CREATE, bo_create),
++	DRM_IOCTL_THAMES_BO_MMAP_OFFSET =
++		DRM_IOCTL_THAMES(WR, BO_MMAP_OFFSET, bo_mmap_offset),
++	DRM_IOCTL_THAMES_BO_PREP =
++		DRM_IOCTL_THAMES(WR, BO_PREP, bo_prep),
++	DRM_IOCTL_THAMES_BO_FINI =
++		DRM_IOCTL_THAMES(WR, BO_FINI, bo_fini),
++	DRM_IOCTL_THAMES_DEV_QUERY =
++		DRM_IOCTL_THAMES(WR, DEV_QUERY, dev_query),
++	DRM_IOCTL_THAMES_JOB_CREATE =
++		DRM_IOCTL_THAMES(WR, JOB_CREATE, job_create),
++	DRM_IOCTL_THAMES_JOB_SUBMIT =
++		DRM_IOCTL_THAMES(WR, JOB_SUBMIT, job_submit),
++	DRM_IOCTL_THAMES_JOB_DESTROY =
++		DRM_IOCTL_THAMES(WR, JOB_DESTROY, job_destroy),
++	DRM_IOCTL_THAMES_BO_BIND =
++		DRM_IOCTL_THAMES(WR, BO_BIND, bo_bind),
++};
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* _THAMES_DRM_H_ */
+diff --git a/meson.build b/meson.build
+index f676f57..ac476dd 100644
+--- a/meson.build
++++ b/meson.build
+@@ -205,7 +205,7 @@ elif gallium_drivers.contains('all')
+    gallium_drivers = [
+      'r300', 'r600', 'radeonsi', 'crocus', 'v3d', 'vc4', 'freedreno', 'etnaviv', 'i915',
+      'nouveau', 'svga', 'tegra', 'virgl', 'lima', 'panfrost', 'llvmpipe', 'softpipe', 'iris',
+-     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu'
++     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu', 'thames'
+    ]
+ endif
+ 
+@@ -235,6 +235,7 @@ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
+ with_gallium_asahi = gallium_drivers.contains('asahi')
+ with_gallium_rocket = gallium_drivers.contains('rocket')
+ with_gallium_ethosu = gallium_drivers.contains('ethosu')
++with_gallium_thames = gallium_drivers.contains('thames')
+ foreach gallium_driver : gallium_drivers
+   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
+ endforeach
+diff --git a/meson.options b/meson.options
+index beb2837..6af97bd 100644
+--- a/meson.options
++++ b/meson.options
+@@ -87,7 +87,7 @@ option(
+     'all', 'auto',
+     'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
+     'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
+-    'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
++    'rocket', 'softpipe', 'svga', 'tegra', 'thames', 'v3d', 'vc4', 'virgl', 'zink',
+   ],
+   description : 'List of gallium drivers to build. If this is set to auto ' +
+                 'all drivers applicable to the target OS/architecture ' +
+diff --git a/src/gallium/drivers/thames/.clang-format b/src/gallium/drivers/thames/.clang-format
+new file mode 100644
+index 0000000..34cd9d7
+--- /dev/null
++++ b/src/gallium/drivers/thames/.clang-format
+@@ -0,0 +1,2 @@
++BasedOnStyle: InheritParentConfig
++DisableFormat: false
+diff --git a/src/gallium/drivers/thames/ci/thames-j722s-fails.txt b/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/src/gallium/drivers/thames/ci/thames-j722s-flakes.txt b/src/gallium/drivers/thames/ci/thames-j722s-flakes.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/src/gallium/drivers/thames/ci/thames-j722s-skips.txt b/src/gallium/drivers/thames/ci/thames-j722s-skips.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+new file mode 100644
+index 0000000..544c5b6
+--- /dev/null
++++ b/src/gallium/drivers/thames/meson.build
+@@ -0,0 +1,22 @@
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++
++files_thames = files(
++  'thames_device.c',
++  'thames_ml.c',
++)
++
++libthames = static_library(
++  'thames',
++  [files_thames],
++  include_directories : [
++    inc_gallium_aux, inc_gallium, inc_include, inc_src,
++  ],
++  gnu_symbol_visibility : 'hidden',
++  dependencies : [idep_mesautil, dep_libdrm],
++)
++
++driver_thames = declare_dependency(
++  compile_args : '-DGALLIUM_THAMES',
++  link_with : [libthameswinsys, libthames]
++)
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+new file mode 100644
+index 0000000..58357a2
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -0,0 +1,432 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "thames_device.h"
++#include "thames_ml.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <string.h>
++#include <unistd.h>
++#include <xf86drm.h>
++
++#include "util/os_mman.h"
++#include "util/u_debug.h"
++#include "util/u_inlines.h"
++#include "util/u_transfer.h"
++
++static const struct debug_named_value thames_debug_options[] = {
++   {"dbg_msgs", THAMES_DBG_MSGS, "Print debug messages"},
++   DEBUG_NAMED_VALUE_END};
++
++DEBUG_GET_ONCE_FLAGS_OPTION(thames_debug, "THAMES_DEBUG", thames_debug_options, 0)
++int thames_debug = 0;
++
++static void
++thames_destroy_screen(struct pipe_screen *pscreen)
++{
++   struct thames_screen *screen = thames_screen(pscreen);
++   int fd = screen->fd;
++
++   ralloc_free(screen);
++   close(fd);
++}
++
++static void
++thames_destroy_context(struct pipe_context *pctx)
++{
++   struct thames_context *ctx = thames_context(pctx);
++
++   ralloc_free(ctx);
++}
++
++/*
++ * Waits for the NPU to be done with the buffer and invalidates the CPU caches,
++ * so that what the NPU wrote is visible to the CPU.
++ *
++ * PIPE_MAP_UNSYNCHRONIZED is deliberately not honoured: the wait and the cache
++ * maintenance are the same operation for the kernel driver, and skipping it
++ * would leave the CPU reading stale cache lines.
++ */
++static bool
++thames_bo_prep(struct thames_screen *screen, struct thames_resource *rsc,
++               unsigned usage)
++{
++   /* The timeout is absolute, so 0 is always in the past and makes the wait
++    * return immediately, and INT64_MAX is as good as waiting forever.
++    */
++   struct drm_thames_bo_prep bo_prep = {
++      .handle = rsc->handle,
++      .timeout_ns = INT64_MAX,
++   };
++
++   if (usage & PIPE_MAP_DONTBLOCK)
++      bo_prep.timeout_ns = 0;
++
++   if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_PREP, &bo_prep) < 0) {
++      const bool cannot_wait = usage & PIPE_MAP_DONTBLOCK;
++      const bool timed_out = errno == ETIME || errno == ETIMEDOUT;
++      const bool busy = errno == EBUSY;
++      const char *error = strerror(errno);
++
++      /* Only a caller that asked not to block can be told that the BO is
++       * busy, and only then is a timeout an expected outcome. Anything else
++       * is a real failure, and the callers of buffer_map() have no way of
++       * reporting it, so it has to be logged here.
++       */
++      if (cannot_wait && (timed_out || busy)) {
++         DBG("BO %u is still in use, not blocking for it\n", rsc->handle);
++         return false;
++      }
++
++      mesa_loge("preparing BO %u for CPU access failed: %s", rsc->handle,
++                error);
++      return false;
++   }
++
++   return true;
++}
++
++/*
++ * Maps the whole BO on first use and keeps the mapping until the resource is
++ * destroyed, so that a transfer can only ever fail on the prep ioctl.
++ */
++static void *
++thames_bo_map(struct thames_screen *screen, struct thames_resource *rsc)
++{
++   struct drm_thames_bo_mmap_offset bo_mmap_offset = {.handle = rsc->handle};
++   void *map;
++   int result;
++   const int prot = PROT_READ | PROT_WRITE;
++
++   if (rsc->map)
++      return rsc->map;
++
++   result = drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_MMAP_OFFSET,
++                     &bo_mmap_offset);
++   if (result < 0) {
++      const char *error = strerror(errno);
++
++      mesa_loge("getting the mmap offset of BO %u failed: %s", rsc->handle,
++                error);
++      return NULL;
++   }
++
++   map = os_mmap(NULL, rsc->bo_size, prot, MAP_SHARED, screen->fd,
++                 bo_mmap_offset.offset);
++   if (map == MAP_FAILED) {
++      const uint64_t offset = bo_mmap_offset.offset;
++      const char *error = strerror(errno);
++
++      mesa_loge("mapping BO %u (offset 0x%" PRIx64 ", size %" PRIu64
++                ") failed: %s",
++                rsc->handle, offset, rsc->bo_size, error);
++      return NULL;
++   }
++
++   rsc->map = map;
++
++   return map;
++}
++
++static void *
++thames_buffer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
++                  unsigned level, unsigned usage, const struct pipe_box *box,
++                  struct pipe_transfer **out_transfer)
++{
++   struct thames_screen *screen = thames_screen(pctx->screen);
++   struct thames_resource *rsc = thames_resource(prsc);
++   struct pipe_transfer *transfer;
++   uint8_t *map;
++   const bool wrong_resource = prsc->target != PIPE_BUFFER || level != 0;
++   const bool box_offset = box->y != 0 || box->z != 0;
++   const bool box_sized = box->height != 1 || box->depth != 1;
++
++   if (wrong_resource || box_offset || box_sized) {
++      mesa_loge("only linear buffers can be mapped");
++      return NULL;
++   }
++
++   transfer = rzalloc(NULL, struct pipe_transfer);
++
++   transfer->level = level;
++   transfer->usage = usage;
++   transfer->box = *box;
++
++   pipe_resource_reference(&transfer->resource, prsc);
++
++   if (!thames_bo_prep(screen, rsc, usage))
++      goto free_transfer;
++
++   map = thames_bo_map(screen, rsc);
++   if (!map)
++      goto free_transfer;
++
++   *out_transfer = transfer;
++
++   return map + box->x;
++
++free_transfer:
++   pipe_resource_reference(&transfer->resource, NULL);
++   ralloc_free(transfer);
++   return NULL;
++}
++
++static void
++thames_buffer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
++{
++   struct thames_screen *screen = thames_screen(pctx->screen);
++   struct thames_resource *rsc = thames_resource(transfer->resource);
++
++   if (transfer->usage & PIPE_MAP_WRITE) {
++      /* Flush the CPU caches, so that what we wrote is visible to the NPU. */
++      struct drm_thames_bo_fini bo_fini = {.handle = rsc->handle};
++
++      if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_FINI, &bo_fini) < 0) {
++         const char *error = strerror(errno);
++
++         mesa_loge("flushing the caches of BO %u failed: %s", rsc->handle,
++                   error);
++      }
++   }
++
++   pipe_resource_reference(&transfer->resource, NULL);
++   ralloc_free(transfer);
++}
++
++static struct pipe_context *
++thames_create_context(struct pipe_screen *pscreen, void *priv, unsigned flags)
++{
++   struct thames_context *ctx = rzalloc(NULL, struct thames_context);
++   struct pipe_context *pctx;
++
++   pctx = &ctx->base;
++   pctx->screen = pscreen;
++   pctx->priv = priv;
++
++   pctx->destroy = thames_destroy_context;
++
++   pctx->buffer_map = thames_buffer_map;
++   pctx->buffer_unmap = thames_buffer_unmap;
++   pctx->buffer_subdata = u_default_buffer_subdata;
++
++   pctx->ml_subgraph_invoke = thames_ml_subgraph_invoke;
++   pctx->ml_subgraph_read_output = thames_ml_subgraph_read_outputs;
++
++   return pctx;
++}
++
++static void
++thames_bo_close(struct thames_screen *screen, uint32_t handle)
++{
++   struct drm_gem_close gem_close = {.handle = handle};
++
++   if (drmIoctl(screen->fd, DRM_IOCTL_GEM_CLOSE, &gem_close) < 0)
++      mesa_loge("closing BO %u failed: %s", handle, strerror(errno));
++}
++
++static struct pipe_resource *
++thames_resource_create(struct pipe_screen *pscreen,
++                       const struct pipe_resource *templat)
++{
++   struct thames_screen *screen = thames_screen(pscreen);
++   struct drm_thames_bo_create bo_create = {0};
++   struct thames_resource *rsc;
++   const bool wrong_target = templat->target != PIPE_BUFFER;
++   const bool wrong_shape = templat->height0 != 1 || templat->depth0 != 1;
++   const bool wrong_array = templat->array_size != 1;
++
++   if (wrong_target || wrong_shape || wrong_array) {
++      mesa_loge("only linear buffers can be allocated");
++      return NULL;
++   }
++
++   rsc = rzalloc(NULL, struct thames_resource);
++
++   rsc->base = *templat;
++   rsc->base.screen = pscreen;
++   pipe_reference_init(&rsc->base.reference, 1);
++
++   bo_create.size = templat->width0;
++
++   if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_BO_CREATE, &bo_create) < 0) {
++      const char *error = strerror(errno);
++
++      mesa_loge("allocating a %u-byte BO failed: %s", templat->width0,
++                error);
++      ralloc_free(rsc);
++      return NULL;
++   }
++
++   rsc->handle = bo_create.handle;
++   rsc->bo_size = bo_create.size;
++
++   DBG("allocated BO %u (%" PRIu64 " bytes)\n", rsc->handle, rsc->bo_size);
++
++   return &rsc->base;
++}
++
++static void
++thames_resource_destroy(struct pipe_screen *pscreen,
++                        struct pipe_resource *prsc)
++{
++   struct thames_screen *screen = thames_screen(pscreen);
++   struct thames_resource *rsc = thames_resource(prsc);
++
++   if (rsc->map && os_munmap(rsc->map, rsc->bo_size) < 0)
++      mesa_loge("unmapping BO %u failed: %s", rsc->handle, strerror(errno));
++
++   thames_bo_close(screen, rsc->handle);
++
++   ralloc_free(rsc);
++}
++
++static int
++thames_screen_get_fd(struct pipe_screen *pscreen)
++{
++   return thames_screen(pscreen)->fd;
++}
++
++static void
++thames_ml_device_destroy(struct pipe_ml_device *pdevice)
++{
++   /* The device is embedded in the screen, which owns its memory. */
++}
++
++static struct pipe_ml_device *
++thames_get_ml_device(struct pipe_screen *pscreen)
++{
++   struct thames_screen *screen = thames_screen(pscreen);
++
++   return &screen->ml_device.base;
++}
++
++/*
++ * A screen can be created from any file descriptor the loader hands us, so
++ * check that the device behind it is one we know how to drive before issuing
++ * any ioctl on it.
++ */
++static bool
++thames_check_device(int fd)
++{
++   drmVersionPtr version = drmGetVersion(fd);
++   bool supported;
++
++   if (!version) {
++      mesa_loge("getting the DRM version failed");
++      return false;
++   }
++
++   supported = version->name && !strcmp(version->name, "thames");
++   if (supported)
++      DBG("kernel driver %s %d.%d.%d\n", version->name, version->version_major,
++          version->version_minor, version->version_patchlevel);
++   else if (version->name)
++      mesa_loge("not a thames device, but a %s one", version->name);
++   else
++      mesa_loge("not a thames device, but a nameless one");
++
++   drmFreeVersion(version);
++
++   return supported;
++}
++
++static const struct thames_core_info thames_core_infos[] = {
++   {
++      .hardware_id = DRM_THAMES_HW_J722S_C7524,
++      .device_id = "thames-j722s",
++   },
++};
++
++static const struct thames_core_info *
++thames_find_core_info(uint32_t hardware_id)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(thames_core_infos); i++) {
++      if (thames_core_infos[i].hardware_id == hardware_id)
++         return &thames_core_infos[i];
++   }
++
++   mesa_loge("unknown hardware ID %u", hardware_id);
++
++   return NULL;
++}
++
++static bool
++thames_query_caps(int fd, struct drm_thames_caps *caps)
++{
++   struct drm_thames_dev_query query = {
++      .type = DRM_THAMES_DEV_QUERY_CAPS,
++      .size = sizeof(*caps),
++      .pointer = (uintptr_t)caps,
++   };
++
++   if (drmIoctl(fd, DRM_IOCTL_THAMES_DEV_QUERY, &query)) {
++      mesa_loge("querying the capabilities failed: %s", strerror(errno));
++      return false;
++   }
++
++   return true;
++}
++
++static void
++thames_ml_device_init(struct thames_ml_device *device,
++                      const struct thames_core_info *core_info)
++{
++   struct pipe_ml_device *ml_device = &device->base;
++
++   ml_device->id = core_info->device_id;
++   ml_device->ml_operation_supported = thames_ml_operation_supported;
++   ml_device->ml_subgraph_create = thames_ml_subgraph_create;
++   ml_device->ml_subgraph_destroy = thames_ml_subgraph_destroy;
++}
++
++struct pipe_screen *
++thames_screen_create(int fd, const struct pipe_screen_config *config,
++                     struct renderonly *ro)
++{
++   const struct thames_core_info *core_info;
++   struct thames_screen *screen;
++   struct pipe_screen *pscreen;
++
++   thames_debug = debug_get_option_thames_debug();
++
++   /* The screen takes ownership of the file descriptor, so it has to be
++    * closed here as well when no screen ends up being created.
++    */
++   if (!thames_check_device(fd))
++      goto close_fd;
++
++   screen = rzalloc(NULL, struct thames_screen);
++
++   screen->fd = fd;
++
++   if (!thames_query_caps(fd, &screen->ml_device.caps)) {
++      ralloc_free(screen);
++      goto close_fd;
++   }
++
++   core_info = thames_find_core_info(screen->ml_device.caps.hardware_id);
++   if (!core_info) {
++      ralloc_free(screen);
++      goto close_fd;
++   }
++
++   pscreen = &screen->pscreen;
++   pscreen->get_screen_fd = thames_screen_get_fd;
++   pscreen->destroy = thames_destroy_screen;
++   pscreen->context_create = thames_create_context;
++   pscreen->resource_create = thames_resource_create;
++   pscreen->resource_destroy = thames_resource_destroy;
++   pscreen->get_ml_device = thames_get_ml_device;
++
++   thames_ml_device_init(&screen->ml_device, core_info);
++   screen->ml_device.base.ml_device_destroy = thames_ml_device_destroy;
++
++   return pscreen;
++
++close_fd:
++   close(fd);
++   return NULL;
++}
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+new file mode 100644
+index 0000000..7287f9b
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -0,0 +1,96 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_DEVICE_H
++#define THAMES_DEVICE_H
++
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/log.h"
++#include "util/ralloc.h"
++
++#include "drm-uapi/thames_accel.h"
++
++enum thames_dbg {
++   THAMES_DBG_MSGS = BITFIELD_BIT(0),
++};
++
++#define THAMES_VECTOR_SIZE 32u
++
++extern int thames_debug;
++
++#define DBG_ENABLED(flag) unlikely(thames_debug &(flag))
++
++#define DBG(fmt, ...)                                 \
++   do {                                               \
++      if (DBG_ENABLED(THAMES_DBG_MSGS))               \
++         mesa_logd("%s:%d: " fmt, __func__, __LINE__, \
++                   ##__VA_ARGS__);                    \
++   } while (0)
++
++struct renderonly;
++
++struct thames_core_info {
++   enum drm_thames_hardware_id hardware_id;
++   const char *device_id;
++};
++
++struct thames_ml_device {
++   struct pipe_ml_device base;
++
++   struct drm_thames_caps caps;
++};
++
++static inline struct thames_ml_device *
++thames_ml_device(struct pipe_ml_device *pdevice)
++{
++   return (struct thames_ml_device *)pdevice;
++}
++
++struct thames_screen {
++   struct pipe_screen pscreen;
++   struct thames_ml_device ml_device;
++
++   int fd;
++};
++
++static inline struct thames_screen *
++thames_screen(struct pipe_screen *pscreen)
++{
++   return (struct thames_screen *)pscreen;
++}
++
++struct thames_context {
++   struct pipe_context base;
++};
++
++static inline struct thames_context *
++thames_context(struct pipe_context *pctx)
++{
++   return (struct thames_context *)pctx;
++}
++
++struct thames_resource {
++   struct pipe_resource base;
++
++   uint32_t handle;
++   uint64_t bo_size;
++
++   /* Mapped lazily on first CPU access and kept until the BO is destroyed. */
++   void *map;
++};
++
++static inline struct thames_resource *
++thames_resource(struct pipe_resource *presource)
++{
++   return (struct thames_resource *)presource;
++}
++
++struct pipe_screen *thames_screen_create(int fd,
++                                         const struct pipe_screen_config *config,
++                                         struct renderonly *ro);
++
++#endif /* THAMES_DEVICE_H */
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+new file mode 100644
+index 0000000..28ac6cd
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "thames_ml.h"
++
++bool
++thames_ml_operation_supported(struct pipe_ml_device *pdevice,
++                              const struct pipe_ml_operation *operation)
++{
++   DBG("operation type %d is not supported\n", operation->type);
++
++   return false;
++}
++
++struct pipe_ml_subgraph *
++thames_ml_subgraph_create(struct pipe_ml_device *pdevice,
++                          const struct pipe_ml_operation *poperations,
++                          unsigned count)
++{
++   DBG("no operation is supported, refusing to compile %u of them\n", count);
++
++   return NULL;
++}
++
++void
++thames_ml_subgraph_destroy(struct pipe_ml_device *pdevice,
++                           struct pipe_ml_subgraph *psubgraph)
++{
++   UNREACHABLE("no subgraph can have been compiled");
++}
++
++void
++thames_ml_subgraph_invoke(struct pipe_context *pcontext,
++                          struct pipe_ml_subgraph *psubgraph,
++                          unsigned inputs_count, unsigned input_idxs[],
++                          void *inputs[], bool is_signed[])
++{
++   UNREACHABLE("no subgraph can have been compiled");
++}
++
++void
++thames_ml_subgraph_read_outputs(struct pipe_context *pcontext,
++                                struct pipe_ml_subgraph *psubgraph,
++                                unsigned outputs_count, unsigned output_idxs[],
++                                void *outputs[], bool is_signed[])
++{
++   UNREACHABLE("no subgraph can have been compiled");
++}
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+new file mode 100644
+index 0000000..6c541da
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -0,0 +1,33 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_ML_H
++#define THAMES_ML_H
++
++#include "thames_device.h"
++
++bool thames_ml_operation_supported(struct pipe_ml_device *pdevice,
++                                   const struct pipe_ml_operation *operation);
++
++struct pipe_ml_subgraph *
++thames_ml_subgraph_create(struct pipe_ml_device *pdevice,
++                          const struct pipe_ml_operation *poperations,
++                          unsigned count);
++
++void thames_ml_subgraph_destroy(struct pipe_ml_device *pdevice,
++                                struct pipe_ml_subgraph *psubgraph);
++
++void thames_ml_subgraph_invoke(struct pipe_context *pcontext,
++                               struct pipe_ml_subgraph *psubgraph,
++                               unsigned inputs_count, unsigned input_idxs[],
++                               void *inputs[], bool is_signed[]);
++
++void thames_ml_subgraph_read_outputs(struct pipe_context *pcontext,
++                                     struct pipe_ml_subgraph *psubgraph,
++                                     unsigned outputs_count,
++                                     unsigned output_idxs[], void *outputs[],
++                                     bool is_signed[]);
++
++#endif /* THAMES_ML_H */
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 25e9511..4531069 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -196,6 +196,12 @@ if with_gallium_ethosu
+ else
+   driver_ethosu = declare_dependency()
+ endif
++if with_gallium_thames
++  subdir('winsys/thames/drm')
++  subdir('drivers/thames')
++else
++  driver_thames = declare_dependency()
++endif
+ if with_gallium_zink
+   if not with_platform_windows
+     subdir('winsys/zink/drm')
+diff --git a/src/gallium/winsys/thames/drm/meson.build b/src/gallium/winsys/thames/drm/meson.build
+new file mode 100644
+index 0000000..867d132
+--- /dev/null
++++ b/src/gallium/winsys/thames/drm/meson.build
+@@ -0,0 +1,13 @@
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++
++libthameswinsys = static_library(
++  'thameswinsys',
++  files('thames_drm_winsys.c'),
++  include_directories : [
++    inc_src, inc_include,
++    inc_gallium, inc_gallium_aux, inc_gallium_drivers,
++  ],
++  gnu_symbol_visibility : 'hidden',
++  dependencies: [dep_libdrm, idep_mesautil],
++)
+diff --git a/src/gallium/winsys/thames/drm/thames_drm_public.h b/src/gallium/winsys/thames/drm/thames_drm_public.h
+new file mode 100644
+index 0000000..cbcd1a3
+--- /dev/null
++++ b/src/gallium/winsys/thames/drm/thames_drm_public.h
+@@ -0,0 +1,17 @@
++/*
++ * Copyright 2014 Broadcom
++ * Copyright 2018 Alyssa Rosenzweig
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_DRM_PUBLIC_H
++#define THAMES_DRM_PUBLIC_H
++
++struct pipe_screen;
++struct pipe_screen_config;
++
++struct pipe_screen *
++thames_drm_screen_create(int fd, const struct pipe_screen_config *config);
++
++#endif /* THAMES_DRM_PUBLIC_H */
+diff --git a/src/gallium/winsys/thames/drm/thames_drm_winsys.c b/src/gallium/winsys/thames/drm/thames_drm_winsys.c
+new file mode 100644
+index 0000000..db3a3a4
+--- /dev/null
++++ b/src/gallium/winsys/thames/drm/thames_drm_winsys.c
+@@ -0,0 +1,33 @@
++/*
++ * Copyright 2014 Broadcom
++ * Copyright 2018 Alyssa Rosenzweig
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include "util/log.h"
++#include "util/os_file.h"
++#include "util/u_screen.h"
++
++#include "thames/thames_device.h"
++#include "thames_drm_public.h"
++
++struct pipe_screen *
++thames_drm_screen_create(int fd, const struct pipe_screen_config *config)
++{
++   int dup_fd = os_dupfd_cloexec(fd);
++
++   if (dup_fd < 0) {
++      const char *error = strerror(errno);
++
++      mesa_loge("couldn't duplicate the device file descriptor: %s",
++                error);
++      return NULL;
++   }
++
++   return u_pipe_screen_lookup_or_create(dup_fd, config, NULL,
++                                         thames_screen_create);
++}
+-- 
+2.55.0
+

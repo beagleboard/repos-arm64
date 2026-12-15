@@ -1,0 +1,217 @@
+From 3839a0f761b616ffead18bd59b114a1f5077965a Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 31/59] thames: Support copying an input tile to the L2 AUX
+ SRAM
+
+Allocate space in L2 SRAM for the input tile to be processed next.
+
+We copy it naively at the start of the kernel, but we will be doing it
+asynchronously with DMA in the future, as with weights.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_conv_emit.c |  4 ++-
+ .../drivers/thames/codegen/thames_conv_priv.h |  1 +
+ .../drivers/thames/codegen/thames_emit.h      |  3 ++
+ src/gallium/drivers/thames/thames_arena.c     | 31 +++++++++++++++++++
+ src/gallium/drivers/thames/thames_device.c    |  2 ++
+ src/gallium/drivers/thames/thames_device.h    |  2 ++
+ src/gallium/drivers/thames/thames_ml.h        | 11 +++++++
+ src/gallium/drivers/thames/thames_operation.h |  9 ++++++
+ 8 files changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 2348545..1ef6c9b 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <assert.h>
++#include <inttypes.h>
+ 
+ #include "../thames_ml.h"
+ #include "thames_codegen.h"
+@@ -358,12 +359,13 @@ emit_bases(struct thames_emitter *emitter,
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const int store_bias = -(int)((conv->input_banks - 1u) * THAMES_CONV_BANK_ROWS);
++   const struct thames_address_range tile_data = thames_conv_get_tile_data(conv);
+ 
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_WEIGHT_BASE, &conv->panel.range);
+    EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, conv->coefs.bias_offset, CONV_REG_BIAS_BASE));
+    EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, conv->coefs.scale_offset, CONV_REG_SCALE_BASE));
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_READ_BASE, &input->address_range);
+-   THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_TILE_BASE, &subgraph->scratch);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_TILE_BASE, &tile_data);
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_STORE_BASE, &output->address_range);
+ 
+    if (conv->input_banks > 1u)
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index ee8e5a7..bc89c7f 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -7,6 +7,7 @@
+ #define THAMES_CONV_PRIV_H
+ 
+ #include <stdalign.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "util/macros.h"
+diff --git a/src/gallium/drivers/thames/codegen/thames_emit.h b/src/gallium/drivers/thames/codegen/thames_emit.h
+index b2a99eb..5f68854 100644
+--- a/src/gallium/drivers/thames/codegen/thames_emit.h
++++ b/src/gallium/drivers/thames/codegen/thames_emit.h
+@@ -129,6 +129,9 @@ thames_emit_patch_branch(struct thames_emitter *emitter, unsigned branch, unsign
+       case THAMES_REGION_L2:                                                                        \
+          EMIT(ADDD_I(D1, THAMES_REG_L2_BASE, (address_range)->offset, reg));                        \
+          break;                                                                                     \
++      case THAMES_REGION_AUX:                                                                       \
++         EMIT(MVKU32(L1, thames_subgraph_get_aux_address(subgraph, (address_range)->offset), reg)); \
++         break;                                                                                     \
+       }                                                                                             \
+    } while (0)
+ 
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+index 8ed8691..ce382ee 100644
+--- a/src/gallium/drivers/thames/thames_arena.c
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -237,6 +237,13 @@ place_scratch_in_l2(struct thames_subgraph *subgraph)
+    return THAMES_L2_ARENA;
+ }
+ 
++static bool
++tile_fits_aux(const struct thames_subgraph *subgraph,
++              const struct thames_operation *operation)
++{
++   return operation->conv.tile.range.size <= thames_subgraph_get_core_info(subgraph)->l2_aux_size;
++}
++
+ static void
+ place_slot_rounds(struct slot_interval *slots, bool *considered,
+                   unsigned count, unsigned base, unsigned arena_size)
+@@ -345,6 +352,26 @@ place_resident_slots(struct thames_subgraph *subgraph)
+    free(considered);
+ }
+ 
++static void
++place_tile_blocks_in_aux_or_ddr(struct thames_subgraph *subgraph)
++{
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      if (operation->type != THAMES_OPERATION_TYPE_CONV || !operation->conv.tile.range.size || thames_address_range_is_in_l2(&operation->conv.tile.range))
++         continue;
++
++      if (tile_fits_aux(subgraph, operation)) {
++         operation->conv.tile.range.region = THAMES_REGION_AUX;
++         operation->conv.tile.range.offset = 0;
++      } else {
++         DBG("a %u-byte tile does not fit AUX (%u bytes); filling it in DDR\n", operation->conv.tile.range.size, core_info->l2_aux_size);
++         operation->conv.tile.range.region = subgraph->scratch.region;
++         operation->conv.tile.range.offset = subgraph->scratch.offset;
++      }
++   }
++}
++
+ static const char *
+ get_region_name(const struct thames_address_range *address_range)
+ {
+@@ -355,6 +382,8 @@ get_region_name(const struct thames_address_range *address_range)
+       return "DDR";
+    case THAMES_REGION_L2:
+       return "L2";
++   case THAMES_REGION_AUX:
++      return "AUX";
+    }
+ 
+    UNREACHABLE("an address range in no region");
+@@ -413,6 +442,8 @@ thames_arena_place_tensors(struct thames_subgraph *subgraph)
+       subgraph->io_size = thames_address_range_get_end(&subgraph->scratch);
+    }
+ 
++   place_tile_blocks_in_aux_or_ddr(subgraph);
++
+    if (DBG_ENABLED(THAMES_DBG_MSGS))
+       debug_dump_address_range(subgraph);
+ }
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index 3cb4975..9a10956 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -422,6 +422,8 @@ static const struct thames_core_info thames_core_infos[] = {
+       .device_id = "thames-j722s",
+       .l2_size = 2u * 1024u * 1024u,
+       .l2_main_dsp_va = 0x7e000000u,
++      .l2_aux_dsp_va = 0x7f000000u,
++      .l2_aux_size = 256u * 1024u,
+       .conv_tile_budget = 222u * 1024u,
+       .clock_mhz = 1000u,
+       .max_shift = 40u,
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index d248f18..00205f5 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -45,6 +45,8 @@ struct thames_core_info {
+ 
+    unsigned l2_size;
+    uint64_t l2_main_dsp_va;
++   uint64_t l2_aux_dsp_va;
++   unsigned l2_aux_size;
+ 
+    unsigned conv_tile_budget;
+ 
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index b5f7afe..cf2666e 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -96,6 +96,17 @@ thames_subgraph_get_core_info(const struct thames_subgraph *subgraph)
+    return thames_ml_device(subgraph->base.device)->core_info;
+ }
+ 
++static inline uint32_t
++thames_subgraph_get_aux_address(const struct thames_subgraph *subgraph,
++                                unsigned offset)
++{
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++
++   assert(core_info->l2_aux_dsp_va + offset <= UINT32_MAX);
++
++   return (uint32_t)(core_info->l2_aux_dsp_va + offset);
++}
++
+ struct thames_tensor *thames_find_tensor(struct thames_subgraph *subgraph,
+                                          unsigned index);
+ 
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 543af6c..237828f 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -27,6 +27,7 @@ enum thames_region {
+    THAMES_REGION_CONSTANTS,
+    THAMES_REGION_IO,
+    THAMES_REGION_L2,
++   THAMES_REGION_AUX,
+ };
+ 
+ struct thames_address_range {
+@@ -119,6 +120,14 @@ struct thames_conv {
+    unsigned tile_pitch;
+ };
+ 
++static inline struct thames_address_range
++thames_conv_get_tile_data(const struct thames_conv *conv)
++{
++   struct thames_address_range tile_data = conv->tile.range;
++
++   return tile_data;
++}
++
+ #define ADD_INPUTS 2u
+ 
+ struct thames_add {
+-- 
+2.55.0
+

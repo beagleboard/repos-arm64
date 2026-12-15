@@ -43,15 +43,20 @@ buildflags = $(shell \
 	dpkg-buildflags --export=configure)
 
 EGL_PLATFORMS = x11
+GALLIUM_DEFAULTS = softpipe
 GALLIUM_DRIVERS = softpipe
+VULKAN_DEFAULTS =
 VULKAN_DRIVERS =
 VULKAN_LAYERS =
 
 confflags_TEFLON = -Dteflon=false
 
 LLVM_ARCHS     = amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x sparc64 x32
-RUSTICL_ARCHS  = amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32
-NVK_ARCHS      = amd64 arm64 armhf i386 ppc64 riscv64 x32
+RUSTICL_ARCHS  = amd64 arm64 armhf i386 loong64 ppc64el riscv64 x32
+### DISABLE NVK_ARCHS on arm64
+#NVK_ARCHS      = amd64 arm64 armhf i386 riscv64
+### DISABLE NVK_ARCHS on arm64
+NVK_ARCHS      = amd64 armhf i386 riscv64
 VALGRIND_ARCHS = amd64 arm64 armhf i386 powerpc ppc64 ppc64el riscv64 s390x
 
 # hurd doesn't do direct rendering
@@ -64,6 +69,7 @@ else
   # hurd also lacks *_CLOEXEC
   EGL_PLATFORMS += wayland
 
+  GALLIUM_DEFAULTS += r300 r600 virtio_gpu
   GALLIUM_DRIVERS += nouveau r300 r600 virgl
   confflags_DIRECT_RENDERING = -Dglx-direct=true
   confflags_GBM = -Dgbm=enabled
@@ -73,21 +79,24 @@ else
   confflags_GALLIUM += -Dvideo-codecs="all"
 
 
-  # Freedreno requires arm in addition
-  ifneq (,$(filter arm arm64,$(DEB_HOST_ARCH_CPU)))
-	GALLIUM_DRIVERS += freedreno
-  endif
-
-  # Rocket and Teflon only support arm64
+  # Rocket, Thames and Teflon only support arm64
   ifneq (,$(filter $(DEB_HOST_ARCH), arm64))
-	GALLIUM_DRIVERS += rocket
+	GALLIUM_DRIVERS += rocket thames
 	confflags_TEFLON = -Dteflon=true
   endif
 
   # etnaviv, tegra, vc4 and v3d kernel support are only available on armhf and arm64
   ifneq (,$(filter $(DEB_HOST_ARCH), armhf arm64))
-	GALLIUM_DRIVERS += etnaviv panfrost svga tegra vc4 v3d
-	VULKAN_DRIVERS += broadcom freedreno panfrost
+	### DISABLE panfrost
+	#GALLIUM_DEFAULTS += panfrost v3d vmwgfx
+	#GALLIUM_DRIVERS += etnaviv panfrost svga tegra vc4 v3d
+	#VULKAN_DEFAULTS += v3dv panvk
+	#VULKAN_DRIVERS += broadcom panfrost
+	### DISABLE panfrost
+	GALLIUM_DEFAULTS += v3d vmwgfx
+	GALLIUM_DRIVERS += etnaviv svga tegra vc4 v3d
+	VULKAN_DEFAULTS += v3dv
+	VULKAN_DRIVERS += broadcom
   endif
 
   ifneq (,$(filter $(DEB_HOST_ARCH), armhf arm64 loong64 riscv64))
@@ -95,21 +104,22 @@ else
   endif
 
   ifneq (,$(filter $(DEB_HOST_ARCH), armhf arm64 riscv64))
+	VULKAN_DEFAULTS += pvr
 	VULKAN_DRIVERS += imagination
-	confflags_IMAGINATION = -Dimagination-srv=true
-	confflags_TOOLS = -Dtools=drm-shim,imagination
-  else
-	confflags_TOOLS = -Dtools=drm-shim
   endif
 
   # Build intel drivers on archs where libdrm-intel is installed
   ifneq (,$(filter $(DEB_HOST_ARCH), amd64 i386 x32))
+	GALLIUM_DEFAULTS += crocus vmwgfx
 	GALLIUM_DRIVERS += crocus i915 svga
+	VULKAN_DEFAULTS += hasvk
 	VULKAN_DRIVERS += intel_hasvk
   endif
 
   ifneq (,$(filter $(DEB_HOST_ARCH), amd64 arm64 i386 loong64 x32 ppc64el riscv64))
+	GALLIUM_DEFAULTS += iris
 	GALLIUM_DRIVERS += iris
+	VULKAN_DEFAULTS += anv
 	VULKAN_DRIVERS += intel
   endif
 
@@ -119,22 +129,35 @@ else
 
   # WSL supports only amd64 and arm64
   ifneq (,$(filter $(DEB_HOST_ARCH), amd64 arm64))
+	GALLIUM_DEFAULTS += d3d12
 	GALLIUM_DRIVERS += d3d12
   endif
 
   # asahi supports only arm64, amd64 and i386
   ifneq (,$(filter $(DEB_HOST_ARCH), arm64 amd64 i386))
+	GALLIUM_DEFAULTS += asahi
 	GALLIUM_DRIVERS += asahi
+	VULKAN_DEFAULTS += hk
 	VULKAN_DRIVERS += asahi
+  endif
+
+  # Enable freedreno on x86 (for FEX) and arm
+  ifneq (,$(filter $(DEB_HOST_ARCH), amd64 armhf arm64 i386))
+	GALLIUM_DEFAULTS += msm
+	GALLIUM_DRIVERS += freedreno
+	VULKAN_DEFAULTS += turnip
+	VULKAN_DRIVERS += freedreno
   endif
 
   # LLVM is required for building r300g, radeonsi and llvmpipe drivers.
   # It's also required for building OpenCL support.
   ifneq (,$(filter $(DEB_HOST_ARCH), $(LLVM_ARCHS)))
+	GALLIUM_DEFAULTS += radeonsi zink
 	GALLIUM_DRIVERS += radeonsi zink llvmpipe
+	VULKAN_DEFAULTS += radv lavapipe venus
 	VULKAN_DRIVERS += amd swrast virtio
 
-	VULKAN_LAYERS += anti-lag device-select intel-nullhw overlay screenshot
+	VULKAN_LAYERS += device-select intel-nullhw overlay screenshot
 	confflags_GALLIUM += -Dllvm=enabled
 
 	# Build rusticl for archs where rustc is available
@@ -144,6 +167,7 @@ else
 
 	ifneq (,$(filter $(DEB_HOST_ARCH), $(NVK_ARCHS)))
 		export MESON_PACKAGE_CACHE_DIR=/usr/share/cargo/registry/
+		VULKAN_DEFAULTS += nvk
 		VULKAN_DRIVERS += nouveau
 	endif
 
@@ -168,7 +192,7 @@ VULKAN_DRIVERS_LIST := $(subst $(space),$(comma),$(VULKAN_DRIVERS))
 VULKAN_LAYERS := $(patsubst %,'%',$(VULKAN_LAYERS))
 VULKAN_LAYERS_LIST := $(subst $(space),$(comma),$(VULKAN_LAYERS))
 
-confflags_GLES = -Dgles1=disabled -Dgles2=enabled
+confflags_GLES = -Dgles1=enabled -Dgles2=enabled
 confflags_GALLIUM += -Dgallium-drivers="[$(GALLIUM_DRIVERS_LIST)]"
 
 confflags += \
@@ -180,14 +204,13 @@ confflags += \
 	-Dglvnd=enabled \
 	-Db_ndebug=true \
 	-Dbuild-tests=true \
-	$(confflags_TOOLS) \
+	-Dtools=drm-shim \
 	$(confflags_DIRECT_RENDERING) \
 	$(confflags_GBM) \
 	$(confflags_GALLIUM) \
 	$(confflags_GLES) \
 	$(confflags_VALGRIND) \
-	$(confflags_TEFLON) \
-	$(confflags_IMAGINATION)
+	$(confflags_TEFLON)
 
 
 rewrite_wrap_files:
@@ -245,6 +268,9 @@ override_dh_install:
 	# use -f here though
 	rm -f debian/tmp/usr/lib/*/libgrl.a
 
+	# meant for CI
+	rm debian/tmp/usr/bin/amdgpu_list_devices
+
 	# Copy the hardlinked *_dri.so correctly.
 	install -m755 -d debian/libgl1-mesa-dri/usr/lib/${DEB_HOST_MULTIARCH}/dri/
 	mv debian/tmp/usr/lib/${DEB_HOST_MULTIARCH}/dri/*_dri.so \
@@ -256,6 +282,21 @@ override_dh_install:
 	mv debian/tmp/usr/lib/${DEB_HOST_MULTIARCH}/dri/*_drv_video.so \
 	   debian/mesa-libgallium/usr/lib/${DEB_HOST_MULTIARCH}/dri/
   endif
+
+	# Handle dri/vulkan defaults before dh_install
+	install -m755 -d debian/mesa-libgallium/usr/share/drirc.d/
+	for file in $(GALLIUM_DEFAULTS); \
+	do \
+		mv debian/tmp/usr/share/drirc.d/00-$${file}-defaults.conf \
+		  debian/mesa-libgallium/usr/share/drirc.d/; \
+	done
+
+	install -m755 -d debian/mesa-vulkan-drivers/usr/share/drirc.d/
+	for file in $(VULKAN_DEFAULTS); \
+	do \
+		mv debian/tmp/usr/share/drirc.d/*-$${file}-*.conf \
+		  debian/mesa-vulkan-drivers/usr/share/drirc.d/; \
+	done
 
 	dh_install -a
 

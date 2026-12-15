@@ -1,0 +1,32 @@
+From 06e7954b6b22da915698b768679722ba67d9d197 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 21/59] teflon: Reject activations in ADD other than relu
+
+Make sure we don't accept fused activations that we cannot represent in
+Gallium.
+
+Generated-by: LLM
+---
+ src/gallium/frontends/teflon/tfl_device.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/gallium/frontends/teflon/tfl_device.c b/src/gallium/frontends/teflon/tfl_device.c
+index 60efde0..0e6bdd1 100644
+--- a/src/gallium/frontends/teflon/tfl_device.c
++++ b/src/gallium/frontends/teflon/tfl_device.c
+@@ -214,6 +214,11 @@ fill_operation(struct teflon_delegate *delegate, TfLiteContext *tf_context, TfLi
+    case kTfLiteBuiltinAdd: {
+       TfLiteAddParams *params = (TfLiteAddParams *)node->builtin_data;
+ 
++      if (params->activation != kTfLiteActNone &&
++          params->activation != kTfLiteActRelu &&
++          params->activation != kTfLiteActRelu6)
++         return false;
++
+       operation->type = PIPE_ML_OPERATION_TYPE_ADD;
+       operation->add.relu = params->activation == kTfLiteActRelu ||
+                             params->activation == kTfLiteActRelu6;
+-- 
+2.55.0
+

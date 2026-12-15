@@ -1,0 +1,224 @@
+From 644b1e3543f2794b351009650aee401fa064c45c Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 43/59] thames: Prepare coefficients for depthwise convolutions
+
+We need to pack weights, biases and scales differently to account for
+the depthwise walk algorithm.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |   5 +
+ .../drivers/thames/codegen/thames_dw_coefs.c  | 126 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_dw_priv.h   |  21 +++
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_lower.c     |   4 +
+ 5 files changed, 157 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_dw_coefs.c
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_dw_priv.h
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 0d0eaf2..4ee342d 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -99,6 +99,11 @@ void thames_conv_build_coefs(struct thames_subgraph *subgraph,
+                              const struct thames_tensor *input,
+                              const struct thames_tensor *output);
+ 
++void thames_dw_build_coefs(struct thames_subgraph *subgraph,
++                           struct thames_operation *operation,
++                           const struct thames_tensor *input,
++                           const struct thames_tensor *output);
++
+ bool thames_add_is_supported(const struct pipe_ml_operation *operation);
+ 
+ void thames_add_calc_quant(struct thames_add *add,
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_coefs.c b/src/gallium/drivers/thames/codegen/thames_dw_coefs.c
+new file mode 100644
+index 0000000..a686cb9
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_dw_coefs.c
+@@ -0,0 +1,126 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "pipe/p_state.h"
++
++#include "../thames_device.h"
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++#include "thames_coefs.h"
++#include "thames_dw_priv.h"
++
++static unsigned
++dw_calc_weight_index(const struct thames_operation *operation, unsigned kernel_row,
++                     unsigned kernel_column, unsigned channel)
++{
++   const unsigned tap = kernel_row * operation->conv.window.width + kernel_column;
++
++   return tap * operation->ofm.channels + channel;
++}
++
++static void
++build_channel_panel(int8_t *panel, const int8_t *taps,
++                    const struct thames_operation *operation, unsigned channel)
++{
++   const unsigned window_height = operation->conv.window.height;
++   const unsigned window_width = operation->conv.window.width;
++   const unsigned window_area = window_height * window_width;
++
++   for (unsigned rotation_step = 0; rotation_step < window_height; rotation_step++) {
++      const unsigned row_base = rotation_step * window_area;
++
++      for (unsigned panel_row = 0; panel_row < window_height; panel_row++) {
++         const unsigned rotated = window_height - rotation_step + panel_row;
++         const unsigned kernel_row = rotated % window_height;
++         const unsigned tap_base = row_base + panel_row * window_width;
++
++         for (unsigned column = 0; column < window_width; column++) {
++            const unsigned source =
++               dw_calc_weight_index(operation, kernel_row, column, channel);
++
++            panel[tap_base + column] = taps[source];
++         }
++      }
++   }
++}
++
++static void
++build_panel(struct thames_subgraph *subgraph, const struct thames_operation *operation)
++{
++   const int8_t *taps = (const int8_t *)operation->conv.coefs.weights->data;
++   int8_t *panel = (int8_t *)(subgraph->constants_data + operation->conv.coefs.weights_offset);
++   const unsigned channel_stride = dw_calc_channel_panel_size(operation);
++
++   for (unsigned channel = 0; channel < operation->ofm.channels; channel++)
++      build_channel_panel(panel + channel * channel_stride, taps, operation, channel);
++}
++
++static void
++build_bias_table(struct thames_subgraph *subgraph, const struct thames_operation *operation,
++                 const int32_t *folded_bias)
++{
++   int32_t *bias = (int32_t *)(subgraph->constants_data + operation->conv.coefs.bias_offset);
++
++   memcpy(bias, folded_bias, operation->ofm.channels * sizeof(int32_t));
++}
++
++static void
++build_scale_table(struct thames_subgraph *subgraph, const struct thames_operation *operation,
++                  const struct thames_channel_requant *requants)
++{
++   uint8_t *scales = subgraph->constants_data + operation->conv.coefs.scale_offset;
++   uint8_t *shifts = subgraph->constants_data + operation->conv.coefs.shift_offset;
++
++   for (unsigned channel = 0; channel < operation->ofm.channels; channel++) {
++      scales[channel] = requants[channel].scale;
++      shifts[channel] = requants[channel].shift;
++   }
++}
++
++void
++thames_dw_build_coefs(struct thames_subgraph *subgraph, struct thames_operation *operation,
++                      const struct thames_tensor *input,
++                      const struct thames_tensor *output)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned panel_size = dw_calc_channel_panel_size(operation);
++   const unsigned weights_size = operation->ofm.channels * panel_size;
++   const unsigned bias_size = operation->ofm.channels * (unsigned)sizeof(int32_t);
++   const int32_t *quantized_bias = (const int32_t *)conv->coefs.bias->data;
++   struct thames_channel_requant *requants;
++   int32_t *folded_bias;
++
++   assert(conv->coefs.weights->data);
++   assert(conv->coefs.weights->zero_point == 0);
++   assert(conv->coefs.weights->dims[3] == operation->ofm.channels);
++   assert(conv->coefs.bias->data);
++   assert(conv->coefs.bias->type_size == sizeof(int32_t));
++
++   conv->coefs.weights_offset = thames_allocate_constants(subgraph, weights_size, THAMES_VECTOR_SIZE);
++   conv->coefs.bias_offset = thames_allocate_constants(subgraph, bias_size, THAMES_VECTOR_SIZE);
++   conv->coefs.scale_offset = thames_allocate_constants(subgraph, operation->ofm.channels, THAMES_VECTOR_SIZE);
++   conv->coefs.shift_offset = thames_allocate_constants(subgraph, operation->ofm.channels, THAMES_VECTOR_SIZE);
++
++   requants = calloc(operation->ofm.channels, sizeof(*requants));
++   folded_bias = calloc(operation->ofm.channels, sizeof(*folded_bias));
++
++   build_panel(subgraph, operation);
++   thames_calc_requants(subgraph, requants, operation->ofm.channels, conv->coefs.weights, input,
++                        output);
++
++   thames_calc_folded_bias(operation->ofm.channels, quantized_bias, input->zero_point,
++                           output->zero_point, input->scale, output->scale,
++                           requants, conv->coefs.weights, true, folded_bias);
++
++   build_bias_table(subgraph, operation, folded_bias);
++   build_scale_table(subgraph, operation, requants);
++
++   free(requants);
++   free(folded_bias);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_priv.h b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+new file mode 100644
+index 0000000..1c2eb2f
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_dw_priv.h
+@@ -0,0 +1,21 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_DW_PRIV_H
++#define THAMES_DW_PRIV_H
++
++#include <stdbool.h>
++
++#include "util/macros.h"
++
++#include "thames_codegen.h"
++
++static inline unsigned
++dw_calc_channel_panel_size(const struct thames_operation *operation)
++{
++   return operation->conv.window.height * operation->conv.window.height * operation->conv.window.width;
++}
++
++#endif /* THAMES_DW_PRIV_H */
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index af6d6fc..e89d779 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -9,6 +9,7 @@ files_thames = files(
+   'codegen/thames_conv_emit.c',
+   'codegen/thames_conv_schedule.c',
+   'codegen/thames_conv_walk.c',
++  'codegen/thames_dw_coefs.c',
+   'codegen/thames_dw_schedule.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 3d86284..b4fe7c5 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -627,6 +627,10 @@ lower_dw(struct thames_subgraph *subgraph,
+ 
+    operation.scratch_size = conv->tile.range.size;
+ 
++   thames_dw_build_coefs(subgraph, &operation, input, output);
++   conv->panel.range.region = THAMES_REGION_CONSTANTS;
++   conv->panel.range.offset = conv->coefs.weights_offset;
++
+    util_dynarray_append(&subgraph->operations, operation);
+ }
+ 
+-- 
+2.55.0
+

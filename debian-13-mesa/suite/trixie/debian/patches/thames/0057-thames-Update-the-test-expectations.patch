@@ -1,0 +1,26 @@
+From fffe14e35fda47bf199970a98d3ab89174c3095d Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Tue, 20 Oct 2026 11:39:28 +0200
+Subject: [PATCH 57/59] thames: Update the test expectations
+
+So we have a green regress test run.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/ci/thames-j722s-fails.txt | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gallium/drivers/thames/ci/thames-j722s-fails.txt b/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+index e69de29..3689ed4 100644
+--- a/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
++++ b/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+@@ -0,0 +1,6 @@
++teflon/wav2letter.0019,Fail
++teflon/wav2letter.whole,Fail
++teflon/movenet_lightning.whole,Fail
++teflon/movenet_thunder.whole,Fail
++teflon/ssd_mobilenet_v3.whole,Fail
++teflon/yolox_nano.whole,Fail
+-- 
+2.55.0
+

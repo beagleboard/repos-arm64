@@ -1,0 +1,86 @@
+From 16ff18ebf5bef961b514ff547dbc45bf6748457c Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 4 Nov 2026 10:02:33 +0100
+Subject: [PATCH 06/59] pipe-loader: Only probe the accel nodes that exist
+
+pipe_loader_probe tried to open every possible accel minor, 640 failing
+opens per delegate creation. List /dev/accel and open only the nodes
+that are there, in minor order.
+
+This was noticeable impacting the performance of the Teflon test suite
+on a machine with relatively slow Arm A53 CPUs.
+
+Generated-by: LLM
+---
+ .../auxiliary/pipe-loader/pipe_loader_drm.c   | 39 ++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index ce6078f..e74a95e 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -30,8 +30,10 @@
+  *
+  **************************************************************************/
+ 
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <xf86drm.h>
+ #include <unistd.h>
+@@ -297,15 +299,48 @@ pipe_loader_accel_probe_fd_nodup(struct pipe_loader_device **dev, int fd)
+    return false;
+ }
+ 
++static int
++compare_minors(const void *a, const void *b)
++{
++   return *(const int *)a - *(const int *)b;
++}
++
++static int
++list_accel_minors(int *minors, int max_minors)
++{
++   DIR *dir = opendir(DRM_ACCEL_DIR_NAME);
++   struct dirent *entry;
++   int n = 0;
++
++   if (!dir)
++      return 0;
++
++   while (n < max_minors && (entry = readdir(dir))) {
++      int minor;
++      char trailing;
++
++      if (sscanf(entry->d_name, "accel%d%c", &minor, &trailing) == 1 &&
++          minor >= 0 && minor <= DRM_ACCEL_MAX_MINOR)
++         minors[n++] = minor;
++   }
++   closedir(dir);
++
++   qsort(minors, n, sizeof(*minors), compare_minors);
++
++   return n;
++}
++
+ int
+ pipe_loader_accel_probe(struct pipe_loader_device **devs, int ndev)
+ {
++   int minors[DRM_ACCEL_MAX_MINOR + 1];
++   int nminors = list_accel_minors(minors, ARRAY_SIZE(minors));
+    int i, j, fd;
+ 
+-   for (i = 0, j = 0; i <= DRM_ACCEL_MAX_MINOR; i++) {
++   for (i = 0, j = 0; i < nminors; i++) {
+       struct pipe_loader_device *dev;
+ 
+-      fd = open_accel_minor(i);
++      fd = open_accel_minor(minors[i]);
+       if (fd < 0)
+          continue;
+ 
+-- 
+2.55.0
+

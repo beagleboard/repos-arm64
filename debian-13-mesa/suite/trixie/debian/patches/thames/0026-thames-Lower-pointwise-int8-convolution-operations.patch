@@ -1,0 +1,450 @@
+From a4787af6d152144684f51e44d9b2071a32e0d060 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 26/59] thames: Lower pointwise int8 convolution operations
+
+Take the Gallium operation and bring it into a thames_operation, a step
+closer to the HW by computing the parameters of the kernel that will
+execute the operation.
+
+These parameters will be used in upcoming commits to encode coefficients,
+program the HW units and as inputs to the DSP kernel.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |   9 ++
+ .../drivers/thames/codegen/thames_conv_priv.h |  47 +++++++
+ .../thames/codegen/thames_conv_schedule.c     | 115 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_graph.c     |   3 +
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_device.c    |   1 +
+ src/gallium/drivers/thames/thames_device.h    |   2 +
+ src/gallium/drivers/thames/thames_lower.c     |  62 +++++++++-
+ src/gallium/drivers/thames/thames_ml.c        |   2 +
+ src/gallium/drivers/thames/thames_operation.h |  34 ++++++
+ 10 files changed, 275 insertions(+), 1 deletion(-)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_conv_priv.h
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 01e0940..9a41e1a 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -16,6 +16,10 @@ struct pipe_ml_operation;
+ struct thames_kernel_buffer;
+ struct thames_emitter;
+ 
++#define THAMES_CONV_MMA_VECTOR 32u
++
++#define THAMES_CONV_BLOCK_PIXELS THAMES_CONV_MMA_VECTOR
++
+ #define ADD_GROUP_ELEMENTS 8u
+ 
+ #define ADD_GROUPS 4u
+@@ -54,6 +58,11 @@ int32_t thames_calc_branch_offset(struct thames_emitter *emitter, unsigned branc
+ #define THAMES_A11_SLOT      0x88u
+ #define THAMES_A12_SLOT      0x90u
+ 
++bool thames_conv_schedule(const struct thames_core_info *core_info,
++                          struct thames_operation *operation,
++                          const struct thames_tensor *input,
++                          const struct thames_tensor *output);
++
+ bool thames_add_is_supported(const struct pipe_ml_operation *operation);
+ 
+ void thames_add_calc_quant(struct thames_add *add,
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+new file mode 100644
+index 0000000..2dff424
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_CONV_PRIV_H
++#define THAMES_CONV_PRIV_H
++
++#include "util/macros.h"
++
++#include "thames_codegen.h"
++
++#define THAMES_CONV_BANK_ROWS THAMES_CONV_MMA_VECTOR
++
++#define THAMES_CONV_TILE_ALIGN 128u
++#define THAMES_CONV_TILE_GUARD 128u
++
++#define CONV_DRAIN_RECEIVES 16u
++
++#define CONV_DRAIN_STORES  4u
++
++#define CONV_PIPELINE_STORES (CONV_DRAIN_RECEIVES + CONV_DRAIN_STORES)
++
++#define CONV_GROUP_DRAIN_TRANSFERS THAMES_CONV_MMA_VECTOR
++
++static inline unsigned
++conv_calc_pixel_blocks(unsigned pixels)
++{
++   return DIV_ROUND_UP(pixels, THAMES_CONV_BLOCK_PIXELS);
++}
++
++static inline unsigned
++conv_calc_chunk_stores(const struct thames_conv *conv, unsigned blocks)
++{
++   return THAMES_CONV_BANK_ROWS * conv->input_banks * blocks;
++}
++
++static inline unsigned
++conv_choose_skipped_stores(unsigned groups)
++{
++   if (groups == 1u)
++      return CONV_PIPELINE_STORES;
++
++   return CONV_PIPELINE_STORES + CONV_GROUP_DRAIN_TRANSFERS;
++}
++
++#endif /* THAMES_CONV_PRIV_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_schedule.c b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+new file mode 100644
+index 0000000..864e5a9
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_conv_schedule.c
+@@ -0,0 +1,115 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++
++#include "util/macros.h"
++
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++#include "thames_conv_priv.h"
++
++static unsigned
++calc_conv_pointwise_tile_pitch(unsigned plane_pixels, unsigned chunk_pixels)
++{
++   if (chunk_pixels < plane_pixels)
++      return thames_calc_channel_pitch(2u * chunk_pixels);
++
++   return thames_calc_channel_pitch(plane_pixels);
++}
++
++static unsigned
++calc_conv_pointwise_tile_volume(unsigned input_channels, unsigned plane_pixels,
++                                unsigned chunk_pixels)
++{
++   const unsigned pitch = calc_conv_pointwise_tile_pitch(plane_pixels, chunk_pixels);
++   const unsigned last_plane_reach = DIV_ROUND_UP(plane_pixels, chunk_pixels) * chunk_pixels;
++
++   return ALIGN_POT(pitch * (input_channels - 1u) + last_plane_reach, THAMES_CONV_TILE_ALIGN);
++}
++
++static unsigned
++calc_conv_pointwise_chunk_pixels(unsigned input_channels, unsigned plane_pixels,
++                                 unsigned tile_budget)
++{
++   unsigned top;
++   unsigned chunk;
++
++   if (plane_pixels <= THAMES_CONV_BLOCK_PIXELS)
++      return plane_pixels;
++
++   top = ((plane_pixels - 1u) / THAMES_CONV_BLOCK_PIXELS) * THAMES_CONV_BLOCK_PIXELS;
++
++   for (chunk = top; chunk >= THAMES_CONV_BLOCK_PIXELS; chunk -= THAMES_CONV_BLOCK_PIXELS) {
++      if (calc_conv_pointwise_tile_volume(input_channels, plane_pixels, chunk) < tile_budget)
++         break;
++   }
++
++   if (chunk < THAMES_CONV_BLOCK_PIXELS)
++      return THAMES_CONV_BLOCK_PIXELS;
++
++   if (chunk == top)
++      return plane_pixels;
++
++   return chunk;
++}
++
++static bool
++conv_chunk_has_stores(const struct thames_conv *conv, unsigned pixels)
++{
++   const unsigned stores = conv_calc_chunk_stores(conv, conv_calc_pixel_blocks(pixels));
++   const unsigned skipped_stores = conv_choose_skipped_stores(conv->channel_groups);
++
++   if (stores <= skipped_stores) {
++      DBG("convolution: chunk of %u pixels has %u stores, not more than the %u skipped\n", pixels,
++          stores, skipped_stores);
++      return false;
++   }
++
++   return true;
++}
++
++static bool
++schedule_pointwise_chunks(const struct thames_core_info *core_info,
++                          struct thames_operation *operation, unsigned plane_pixels)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned tile_budget = core_info->conv_tile_budget;
++   unsigned tile_volume;
++   unsigned tile_size;
++
++   conv->chunk_pixels = calc_conv_pointwise_chunk_pixels(operation->ifm.channels, plane_pixels, tile_budget);
++   conv->full_chunks = plane_pixels / conv->chunk_pixels;
++   conv->remainder_pixels = plane_pixels % conv->chunk_pixels;
++   assert(conv->full_chunks >= 1u);
++
++   tile_volume = calc_conv_pointwise_tile_volume(operation->ifm.channels, plane_pixels, conv->chunk_pixels);
++   tile_size = tile_volume + THAMES_CONV_TILE_GUARD;
++   conv->tile.range.size = tile_size;
++
++   if (conv->remainder_pixels && !conv_chunk_has_stores(conv, conv->remainder_pixels))
++      return false;
++
++   return conv_chunk_has_stores(conv, conv->chunk_pixels);
++}
++
++bool
++thames_conv_schedule(const struct thames_core_info *core_info,
++                     struct thames_operation *operation,
++                     const struct thames_tensor *input,
++                     const struct thames_tensor *output)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned plane_pixels = output->shape.height * output->shape.width;
++
++   conv->taps = conv->window.height * conv->window.width * operation->ifm.channels;
++
++   conv->input_banks = DIV_ROUND_UP(conv->taps, THAMES_CONV_BANK_ROWS);
++   conv->channel_groups = DIV_ROUND_UP(operation->ofm.channels, THAMES_CONV_BANK_ROWS);
++
++   assert(conv->padding.top == 0u && conv->padding.bottom == 0u);
++   assert(conv->padding.left == 0u && conv->padding.right == 0u);
++   return schedule_pointwise_chunks(core_info, operation, plane_pixels);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 57fb9ff..6be5371 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -162,6 +162,9 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+          thames_compile_add(subgraph, operation, kernel);
+          break;
+ 
++      case THAMES_OPERATION_TYPE_CONV:
++         UNREACHABLE("Unsupported operation type");
++
+       case THAMES_OPERATION_TYPE_TO_NCHW:
+       case THAMES_OPERATION_TYPE_FROM_NCHW:
+          thames_compile_nchw(subgraph, operation, kernel);
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 75792a4..13195bb 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -3,6 +3,7 @@
+ 
+ files_thames = files(
+   'codegen/thames_add.c',
++  'codegen/thames_conv_schedule.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+   'codegen/thames_nchw_rgb.c',
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index 9446975..dd28667 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -422,6 +422,7 @@ static const struct thames_core_info thames_core_infos[] = {
+       .device_id = "thames-j722s",
+       .l2_size = 2u * 1024u * 1024u,
+       .l2_main_dsp_va = 0x7e000000u,
++      .conv_tile_budget = 222u * 1024u,
+       .clock_mhz = 1000u,
+    },
+ };
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index 35ad6bb..821515e 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -46,6 +46,8 @@ struct thames_core_info {
+    unsigned l2_size;
+    uint64_t l2_main_dsp_va;
+ 
++   unsigned conv_tile_budget;
++
+    unsigned clock_mhz;
+ };
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index f244e61..c3af6ba 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <assert.h>
++#include <stdint.h>
+ 
+ #include "util/macros.h"
+ 
+@@ -75,8 +76,9 @@ register_edges(struct thames_subgraph *subgraph,
+          const unsigned index = ptensor->index;
+          bool produced = frontend_produces(poperations, count, index);
+          bool registered = thames_find_tensor(subgraph, index) != NULL;
++         bool is_constant = ptensor->data != NULL;
+ 
+-         if (!produced && !registered)
++         if (!produced && !registered && !is_constant)
+             register_tensor(subgraph, index, ptensor, THAMES_LAYOUT_NHWC);
+       }
+ 
+@@ -334,6 +336,60 @@ lower_add(struct thames_subgraph *subgraph,
+    util_dynarray_append(&subgraph->operations, operation);
+ }
+ 
++static void
++copy_conv_shape(struct thames_operation *operation,
++                const struct pipe_ml_operation *poperation)
++{
++   const struct pipe_tensor *pweights = poperation->conv.weight_tensor;
++
++   operation->conv.window.height = pweights->dims[1];
++   operation->conv.window.width = pweights->dims[2];
++   operation->conv.padding.top = poperation->conv.padding_top;
++   operation->conv.padding.bottom = poperation->conv.padding_bottom;
++   operation->conv.padding.left = poperation->conv.padding_left;
++   operation->conv.padding.right = poperation->conv.padding_right;
++
++   copy_shape(&operation->ifm, poperation->input_tensors[0]);
++   copy_shape(&operation->ofm, poperation->output_tensors[0]);
++}
++
++static void
++lower_conv(struct thames_subgraph *subgraph,
++           const struct pipe_ml_operation *poperation, unsigned out)
++{
++   const struct pipe_tensor *pinput = poperation->input_tensors[0];
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++   struct thames_operation operation = {0};
++   struct thames_conv *conv = &operation.conv;
++   const struct thames_tensor *input;
++   const struct thames_tensor *output;
++   ASSERTED bool tile_fits;
++
++   operation.type = THAMES_OPERATION_TYPE_CONV;
++   operation.input_count = 1;
++   operation.output_idx = out;
++
++   copy_conv_shape(&operation, poperation);
++
++   operation.input_idx[0] = thames_lower_ensure_nchw_input(subgraph, pinput);
++
++   input = thames_find_tensor(subgraph, operation.input_idx[0]);
++   output = thames_find_tensor(subgraph, out);
++
++   assert(poperation->conv.activation_min <= INT8_MIN);
++   assert(poperation->conv.activation_max >= INT8_MAX);
++
++   assert(output->shape.height == input->shape.height);
++   assert(output->shape.width == input->shape.width);
++
++   tile_fits = thames_conv_schedule(core_info, &operation, input, output);
++   assert(tile_fits);
++
++   operation.scratch_size = conv->tile.range.size;
++
++   util_dynarray_append(&subgraph->operations, operation);
++}
++
+ static unsigned
+ count_tensors(const struct pipe_ml_operation *poperations, unsigned count)
+ {
+@@ -390,6 +446,10 @@ thames_lower_graph(struct thames_subgraph *subgraph,
+          lower_add(subgraph, poperation, out);
+          break;
+ 
++      case PIPE_ML_OPERATION_TYPE_CONVOLUTION:
++         lower_conv(subgraph, poperation, out);
++         break;
++
+       default:
+          UNREACHABLE("Unsupported operation type");
+       }
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 568eaf4..e0874f9 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -632,6 +632,8 @@ get_operation_type_name(const struct thames_operation *operation)
+    switch (operation->type) {
+    case THAMES_OPERATION_TYPE_ADD:
+       return "add";
++   case THAMES_OPERATION_TYPE_CONV:
++      return "conv";
+    case THAMES_OPERATION_TYPE_TO_NCHW:
+       return "to_nchw";
+    case THAMES_OPERATION_TYPE_FROM_NCHW:
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index bfea0a0..f79f38c 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -16,6 +16,7 @@ enum thames_layout {
+ 
+ enum thames_operation_type {
+    THAMES_OPERATION_TYPE_ADD,
++   THAMES_OPERATION_TYPE_CONV,
+    THAMES_OPERATION_TYPE_TO_NCHW,
+    THAMES_OPERATION_TYPE_FROM_NCHW,
+ };
+@@ -65,6 +66,38 @@ struct thames_tensor {
+    bool is_external_output;
+ };
+ 
++struct thames_window {
++   unsigned height;
++   unsigned width;
++};
++
++struct thames_padding {
++   unsigned top;
++   unsigned bottom;
++   unsigned left;
++   unsigned right;
++};
++
++struct thames_block {
++   struct thames_address_range range;
++};
++
++struct thames_conv {
++   struct thames_window window;
++   struct thames_padding padding;
++
++   struct thames_block tile;
++
++   unsigned taps;
++
++   unsigned input_banks;
++   unsigned channel_groups;
++
++   unsigned chunk_pixels;
++   unsigned full_chunks;
++   unsigned remainder_pixels;
++};
++
+ #define ADD_INPUTS 2u
+ 
+ struct thames_add {
+@@ -131,6 +164,7 @@ struct thames_operation {
+ 
+    union {
+       struct thames_add add;
++      struct thames_conv conv;
+       struct thames_nchw nchw;
+    };
+ };
+-- 
+2.55.0
+

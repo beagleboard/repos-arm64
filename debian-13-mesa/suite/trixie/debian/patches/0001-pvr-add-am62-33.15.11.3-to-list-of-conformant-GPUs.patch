@@ -1,0 +1,29 @@
+From f528c22fcc2620abad90865416168aec32896e61 Mon Sep 17 00:00:00 2001
+From: Robert Nelson <robertcnelson@gmail.com>
+Date: Fri, 2 Oct 2026 17:54:11 -0500
+Subject: [PATCH] pvr: add am62 (33.15.11.3) to list of conformant GPUs
+
+Signed-off-by: Robert Nelson <robertcnelson@gmail.com>
+---
+ src/imagination/vulkan/pvr_physical_device.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 9d614270e69..a1910c3227d 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -1119,8 +1119,9 @@ static bool pvr_device_is_conformant(const struct pvr_device_info *info)
+ {
+    const uint64_t bvnc = pvr_get_packed_bvnc(info);
+    switch (bvnc) {
+-   case PVR_BVNC_PACK(36, 52, 104, 182):
+-   case PVR_BVNC_PACK(36, 53, 104, 796):
++   case PVR_BVNC_PACK(33, 15, 11, 3): /* AM62 Play */
++   case PVR_BVNC_PACK(36, 52, 104, 182): /* BeagleV-ahead TH1520 */
++   case PVR_BVNC_PACK(36, 53, 104, 796): /* AM67 BeagleY-AI */
+       return true;
+ 
+    default:
+-- 
+2.55.0
+

@@ -1,0 +1,146 @@
+From 2ff7cc6cf94e15440095afcb7069ed4a281eea21 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 40/59] thames: Emit the walk for strided dense convolutions
+
+The outer loop iterates over chunks of rows, with each chunk iterating
+in turn over its groups of channels.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_conv_emit.c | 11 ++-
+ .../drivers/thames/codegen/thames_conv_priv.h |  6 ++
+ .../drivers/thames/codegen/thames_conv_walk.c | 83 +++++++++++++++++++
+ 3 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 0702e26..fc9a09a 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -422,8 +422,15 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+ 
+    emit_bases(&emitter, subgraph, operation, input, output);
+ 
+-   if (conv->walk == CONV_WALK_POINTWISE)
++   switch (conv->walk) {
++   case CONV_WALK_POINTWISE:
+       thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
+-   else
++      break;
++   case CONV_WALK_WINDOWED:
+       thames_conv_emit_windowed(&emitter, subgraph, operation, chunks);
++      break;
++   case CONV_WALK_STRIDED:
++      thames_conv_emit_strided(&emitter, operation, chunks, input, output);
++      break;
++   }
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index adbc959..562f88a 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -182,4 +182,10 @@ void thames_conv_emit_windowed(struct thames_emitter *emitter,
+                                const struct thames_operation *operation,
+                                const struct conv_chunk *chunks);
+ 
++void thames_conv_emit_strided(struct thames_emitter *emitter,
++                              const struct thames_operation *operation,
++                              const struct conv_chunk *chunks,
++                              const struct thames_tensor *input,
++                              const struct thames_tensor *output);
++
+ #endif /* THAMES_CONV_PRIV_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_walk.c b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+index c5e54c7..0193254 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_walk.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+@@ -69,3 +69,86 @@ thames_conv_emit_windowed(struct thames_emitter *emitter,
+ 
+    thames_conv_emit_closes(emitter);
+ }
++
++#define CONV_STRIDED_BIAS_STEP  (THAMES_CONV_MMA_VECTOR * (unsigned)sizeof(int32_t))
++#define CONV_STRIDED_SCALE_STEP THAMES_CONV_MMA_VECTOR
++
++static unsigned
++conv_calc_strided_weight_step(const struct thames_conv *conv)
++{
++   return THAMES_CONV_BANK_ROWS * conv->panel_pitch;
++}
++
++static unsigned
++conv_calc_strided_store_step(const struct thames_conv *conv,
++                             const struct thames_tensor *output)
++{
++   return THAMES_CONV_BANK_ROWS * thames_tensor_get_plane_stride(output);
++}
++
++static void
++emit_strided_chunk(struct thames_emitter *emitter,
++                   const struct thames_conv *conv,
++                   const struct conv_chunk *chunk,
++                   const struct thames_tensor *output)
++{
++   const unsigned weight_step = conv_calc_strided_weight_step(conv);
++   const unsigned store_step = conv_calc_strided_store_step(conv, output);
++   unsigned loop;
++
++   thames_units_fill_tile(emitter, chunk->tile_read, chunk->tile_write, chunk->tile_vectors);
++
++   EMIT(MVKU32(L1, 0x0u, CONV_REG_GROUP_INDEX));
++
++   loop = thames_emit_position(emitter);
++   thames_conv_emit_body(emitter, chunk);
++   EMIT(ADDD_I(D1, CONV_REG_WEIGHT_BASE, weight_step, CONV_REG_WEIGHT_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_BIAS_BASE, CONV_STRIDED_BIAS_STEP, CONV_REG_BIAS_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_SCALE_BASE, CONV_STRIDED_SCALE_STEP, CONV_REG_SCALE_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_STORE_BASE, store_step, CONV_REG_STORE_BASE));
++   EMIT(ADDW_I(D1, CONV_REG_GROUP_INDEX, 0x1u, CONV_REG_GROUP_INDEX));
++   EMIT(MVKU32(L1, conv->channel_groups, CONV_REG_GROUP_COUNT));
++   EMIT(CMPGTW(L1, CONV_REG_GROUP_COUNT, CONV_REG_GROUP_INDEX, A0));
++   thames_emit_loop_end(emitter, loop);
++}
++
++void
++thames_conv_emit_strided(struct thames_emitter *emitter,
++                         const struct thames_operation *operation,
++                         const struct conv_chunk *chunks,
++                         const struct thames_tensor *input,
++                         const struct thames_tensor *output)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const struct conv_chunk *full = &chunks[CONV_CHUNK_FULL];
++   const unsigned groups = conv->channel_groups;
++   const unsigned weight_step = conv_calc_strided_weight_step(conv);
++   const unsigned store_step = conv_calc_strided_store_step(conv, output);
++   const unsigned input_row_pitch = thames_tensor_get_row_pitch(input);
++   const int row_advance = (int)(conv->chunk_rows * output->shape.width);
++   const int weight_reset = -(int)(groups * weight_step);
++   const int bias_reset = -(int)(groups * CONV_STRIDED_BIAS_STEP);
++   const int scale_reset = -(int)(groups * CONV_STRIDED_SCALE_STEP);
++   const int chunk_store = row_advance - (int)(groups * store_step);
++   const unsigned chunk_read = conv->chunk_rows * conv->window.stride_height * input_row_pitch;
++   unsigned loop;
++
++   EMIT(MVKU32(L1, 0x0u, CONV_REG_CHUNK_INDEX));
++   EMIT(MVKU32(L1, conv->full_chunks, CONV_REG_CHUNK_COUNT));
++
++   loop = thames_emit_position(emitter);
++   emit_strided_chunk(emitter, conv, full, output);
++   EMIT(ADDD_I(D1, CONV_REG_WEIGHT_BASE, weight_reset, CONV_REG_WEIGHT_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_BIAS_BASE, bias_reset, CONV_REG_BIAS_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_SCALE_BASE, scale_reset, CONV_REG_SCALE_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_STORE_BASE, chunk_store, CONV_REG_STORE_BASE));
++   EMIT(ADDD_I(D1, CONV_REG_READ_BASE, chunk_read, CONV_REG_READ_BASE));
++   EMIT(ADDW_I(D1, CONV_REG_CHUNK_INDEX, 0x1u, CONV_REG_CHUNK_INDEX));
++   EMIT(CMPGTW(L1, CONV_REG_CHUNK_COUNT, CONV_REG_CHUNK_INDEX, A0));
++   thames_emit_loop_end(emitter, loop);
++
++   if (conv->remainder_rows)
++      emit_strided_chunk(emitter, conv, &chunks[CONV_CHUNK_REMAINDER], output);
++
++   thames_conv_emit_closes(emitter);
++}
+-- 
+2.55.0
+

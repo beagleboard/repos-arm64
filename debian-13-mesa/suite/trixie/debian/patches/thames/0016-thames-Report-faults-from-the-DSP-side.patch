@@ -1,0 +1,585 @@
+From e651f71c0f99c2e469a31133adadf878768697cc Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 30 Sep 2026 16:55:08 +0200
+Subject: [PATCH 16/59] thames: Report faults from the DSP side
+
+When a fence reports an error, query the kernel driver for any fault
+information it could have, and log it out.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/meson.build    |   1 +
+ src/gallium/drivers/thames/thames_fault.c | 466 ++++++++++++++++++++++
+ src/gallium/drivers/thames/thames_fault.h |  16 +
+ src/gallium/drivers/thames/thames_ml.c    |  13 +-
+ src/gallium/drivers/thames/thames_ml.h    |   1 +
+ 5 files changed, 489 insertions(+), 8 deletions(-)
+ create mode 100644 src/gallium/drivers/thames/thames_fault.c
+ create mode 100644 src/gallium/drivers/thames/thames_fault.h
+
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 8c10f8e..c618a29 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -5,6 +5,7 @@ files_thames = files(
+   'codegen/thames_graph.c',
+   'thames_arena.c',
+   'thames_device.c',
++  'thames_fault.c',
+   'thames_lower.c',
+   'thames_ml.c',
+ )
+diff --git a/src/gallium/drivers/thames/thames_fault.c b/src/gallium/drivers/thames/thames_fault.c
+new file mode 100644
+index 0000000..a0b362d
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_fault.c
+@@ -0,0 +1,466 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <xf86drm.h>
++
++#include "util/libsync.h"
++
++#include "c7x_exception.h"
++#include "thames_device.h"
++#include "thames_fault.h"
++#include "thames_ml.h"
++
++static int
++read_job_error(struct thames_subgraph *subgraph)
++{
++   struct sync_file_info *info = NULL;
++   int sync_file;
++   int error = 0;
++   int ret;
++
++   if (!subgraph->sync_point)
++      return 0;
++
++   ret = drmSyncobjExportSyncFile(subgraph->fd, subgraph->sync_handle,
++                                  &sync_file);
++   if (ret == 0) {
++      info = sync_file_info(sync_file);
++      close(sync_file);
++   }
++
++   if (!info) {
++      const char *message = strerror(errno);
++
++      mesa_loge("reading the fence of job %u failed: %s",
++                subgraph->job_handle, message);
++      return 0;
++   }
++
++   if (info->status < 0)
++      error = -info->status;
++   free(info);
++
++   return error;
++}
++
++static const char *
++get_job_error_reason(int error)
++{
++   switch (error) {
++   case 0:
++      return "no error reported";
++   case ECANCELED:
++      return "the context is banned after its faults";
++   case ENODEV:
++      return "the core is offline";
++   case EIO:
++      return "failed with no fault record";
++   }
++
++   return strerror(error);
++}
++
++static void
++report_job_not_run(struct thames_subgraph *subgraph)
++{
++   const char *refused = "";
++   const char *reason;
++   int error;
++
++   if (subgraph->submit_error) {
++      refused = "refused: ";
++      error = subgraph->submit_error;
++   } else {
++      error = read_job_error(subgraph);
++   }
++
++   reason = get_job_error_reason(error);
++   mesa_loge("the NPU did not run this subgraph's kernel (%s%s); its "
++             "outputs hold whatever they held before",
++             refused, reason);
++}
++
++enum thames_cxm {
++   THAMES_CXM_GUEST_USER = 0,
++   THAMES_CXM_GUEST_SUPERVISOR = 1,
++   THAMES_CXM_ROOT_USER = 2,
++   THAMES_CXM_ROOT_SUPERVISOR = 3,
++   THAMES_CXM_SECURE_USER = 4,
++   THAMES_CXM_SECURE_SUPERVISOR = 5,
++};
++#define THAMES_TSR_CXM_MASK BITFIELD64_MASK(3)
++
++static const char *
++get_execution_mode_name(unsigned cxm)
++{
++   switch (cxm) {
++   case THAMES_CXM_GUEST_USER:
++      return "guest user";
++   case THAMES_CXM_GUEST_SUPERVISOR:
++      return "guest supervisor";
++   case THAMES_CXM_ROOT_USER:
++      return "root user";
++   case THAMES_CXM_ROOT_SUPERVISOR:
++      return "root supervisor";
++   case THAMES_CXM_SECURE_USER:
++      return "secure user";
++   case THAMES_CXM_SECURE_SUPERVISOR:
++      return "secure supervisor";
++   }
++
++   return "reserved";
++}
++
++enum thames_page_fault_unit {
++   THAMES_PAGE_FAULT_PROGRAM_FETCH = 0,
++   THAMES_PAGE_FAULT_DATA_ACCESS = 1,
++   THAMES_PAGE_FAULT_SPECULATIVE_LOAD = 2,
++   THAMES_PAGE_FAULT_STREAM = 3,
++};
++#define THAMES_IESR_DATA_READ     BITFIELD64_BIT(6)
++#define THAMES_IESR_SUBTYPE_SHIFT 16
++#define THAMES_IESR_SUBTYPE_MASK  BITFIELD64_MASK(4)
++
++enum thames_mmu_fault_class {
++   THAMES_MMU_FAULT_ADDRESS_SIZE = 0,
++   THAMES_MMU_FAULT_TRANSLATION = 1,
++   THAMES_MMU_FAULT_ACCESS_FLAG = 2,
++   THAMES_MMU_FAULT_PERMISSION = 3,
++};
++#define THAMES_MMU_STATUS_CODE_MASK   BITFIELD64_MASK(6)
++#define THAMES_MMU_STATUS_LEVEL_MASK  BITFIELD64_MASK(2)
++#define THAMES_MMU_STATUS_CLASS_SHIFT 2
++
++static const char *
++get_mmu_fault_class_name(unsigned fault_class)
++{
++   switch (fault_class) {
++   case THAMES_MMU_FAULT_ADDRESS_SIZE:
++      return "address size";
++   case THAMES_MMU_FAULT_TRANSLATION:
++      return "translation";
++   case THAMES_MMU_FAULT_ACCESS_FLAG:
++      return "access flag";
++   case THAMES_MMU_FAULT_PERMISSION:
++      return "permission";
++   }
++
++   return NULL;
++}
++
++static void
++report_mmu_fault_status(const char *prefix, uint64_t syndrome,
++                        const char *suffix)
++{
++   const unsigned code = syndrome & THAMES_MMU_STATUS_CODE_MASK;
++   const unsigned level = code & THAMES_MMU_STATUS_LEVEL_MASK;
++   const unsigned fault_class = code >> THAMES_MMU_STATUS_CLASS_SHIFT;
++   const char *class_name = get_mmu_fault_class_name(fault_class);
++
++   if (class_name)
++      mesa_loge("%s%s fault at level %u%s", prefix, class_name, level,
++                suffix);
++   else
++      mesa_loge("%sunknown MMU fault status code 0x%x%s", prefix, code,
++                suffix);
++}
++
++static unsigned
++get_page_fault_unit(uint64_t iesr)
++{
++   return (iesr >> THAMES_IESR_SUBTYPE_SHIFT) & THAMES_IESR_SUBTYPE_MASK;
++}
++
++static const char *
++get_page_fault_access_name(unsigned unit, uint64_t iesr)
++{
++   switch (unit) {
++   case THAMES_PAGE_FAULT_PROGRAM_FETCH:
++   case THAMES_PAGE_FAULT_SPECULATIVE_LOAD:
++   case THAMES_PAGE_FAULT_STREAM:
++      return "";
++   case THAMES_PAGE_FAULT_DATA_ACCESS:
++      if (iesr & THAMES_IESR_DATA_READ)
++         return ", on a read";
++      else
++         return ", on a write";
++   }
++
++   return NULL;
++}
++
++static void
++report_page_fault_status(uint64_t iesr)
++{
++   const unsigned unit = get_page_fault_unit(iesr);
++   const char *access_name = get_page_fault_access_name(unit, iesr);
++
++   if (access_name)
++      report_mmu_fault_status("    ", iesr, access_name);
++}
++
++enum thames_stream_fault {
++   THAMES_STREAM_FAULT_INVALID_TEMPLATE = 1,
++   THAMES_STREAM_FAULT_ACTIVE_MISMATCH = 2,
++   THAMES_STREAM_FAULT_INACTIVE_READ = 3,
++   THAMES_STREAM_FAULT_ADDRESS_ROLLOVER = 4,
++   THAMES_STREAM_FAULT_STORAGE_PARITY = 5,
++   THAMES_STREAM_FAULT_FRAGMENTED_L2_RETURN = 6,
++};
++#define THAMES_SE_FSR_ERROR         BITFIELD64_BIT(12)
++#define THAMES_SE_FSR_MMU           BITFIELD64_BIT(11)
++#define THAMES_SE_FSR_L2            BITFIELD64_BIT(10)
++#define THAMES_SE_FSR_SYNDROME_MASK BITFIELD64_MASK(3)
++
++static const char *
++get_stream_fault_name(unsigned syndrome)
++{
++   switch (syndrome) {
++   case THAMES_STREAM_FAULT_INVALID_TEMPLATE:
++      return "invalid stream template";
++   case THAMES_STREAM_FAULT_ACTIVE_MISMATCH:
++      return "stream-active mismatch";
++   case THAMES_STREAM_FAULT_INACTIVE_READ:
++      return "CPU read while the stream is inactive";
++   case THAMES_STREAM_FAULT_ADDRESS_ROLLOVER:
++      return "address bit 48 rollover";
++   case THAMES_STREAM_FAULT_STORAGE_PARITY:
++      return "internal storage parity error";
++   case THAMES_STREAM_FAULT_FRAGMENTED_L2_RETURN:
++      return "fragmented L2 return";
++   }
++
++   return NULL;
++}
++
++static void
++report_stream_fault(unsigned stream, uint64_t far, uint64_t fsr)
++{
++   const unsigned syndrome = fsr & THAMES_SE_FSR_SYNDROME_MASK;
++   const char *fault_name = get_stream_fault_name(syndrome);
++   char location[48];
++   char prefix[64];
++
++   if (!(fsr & THAMES_SE_FSR_ERROR))
++      return;
++
++   if (far)
++      snprintf(location, sizeof(location), "SE%u: fault at 0x%" PRIx64,
++               stream, far);
++   else
++      snprintf(location, sizeof(location), "SE%u: fault at no address",
++               stream);
++
++   if (fsr & THAMES_SE_FSR_MMU) {
++      snprintf(prefix, sizeof(prefix), "  %s, MMU fault, ", location);
++      report_mmu_fault_status(prefix, fsr, "");
++   } else if (fsr & THAMES_SE_FSR_L2) {
++      mesa_loge("  %s, L2 error, syndrome %u", location, syndrome);
++   } else if (fault_name) {
++      mesa_loge("  %s, %s", location, fault_name);
++   } else {
++      mesa_loge("  %s, unknown stream fault syndrome %u", location,
++                syndrome);
++   }
++}
++
++struct subgraph_buffer {
++   const char *role;
++   const struct thames_resource *resource;
++};
++
++static struct subgraph_buffer
++find_subgraph_buffer(const struct thames_subgraph *subgraph, uint64_t address)
++{
++   const struct subgraph_buffer buffers[] = {
++      {"kernel", thames_resource(subgraph->kernel_rsrc)},
++      {"params", thames_resource(subgraph->params_rsrc)},
++      {"constants", thames_resource(subgraph->constants_rsrc)},
++      {"io", thames_resource(subgraph->io_rsrc)},
++      {"status", thames_resource(subgraph->status_rsrc)},
++   };
++   const struct subgraph_buffer none = {0};
++
++   for (unsigned i = 0; i < ARRAY_SIZE(buffers); i++) {
++      const struct thames_resource *resource = buffers[i].resource;
++      const uint64_t end = resource->iova + resource->bo_size;
++
++      if (address >= resource->iova && address < end)
++         return buffers[i];
++   }
++
++   return none;
++}
++
++static void
++report_faulting_address(const struct thames_subgraph *subgraph,
++                        uint64_t address)
++{
++   const struct subgraph_buffer buffer =
++      find_subgraph_buffer(subgraph, address);
++   char flag_names[64] = "";
++   unsigned flags;
++   uint64_t offset;
++
++   if (!buffer.resource) {
++      mesa_loge("  faulting address: 0x%" PRIx64
++                ", in no buffer of the subgraph",
++                address);
++   } else {
++      flags = buffer.resource->base.flags;
++      offset = address - buffer.resource->iova;
++
++      if (flags & THAMES_RESOURCE_FLAG_EXECUTABLE)
++         strcat(flag_names, ", executable");
++      if (flags & THAMES_RESOURCE_FLAG_READ_ONLY)
++         strcat(flag_names, ", read-only");
++
++      mesa_loge("  faulting address: %s + 0x%" PRIx64 "%s", buffer.role,
++                offset, flag_names);
++   }
++}
++
++static void
++report_stream_faults(const struct drm_thames_job_fault *fault)
++{
++   const uint64_t se0_far = fault->registers[DRM_THAMES_REG_SE0_FAR];
++   const uint64_t se0_fsr = fault->registers[DRM_THAMES_REG_SE0_FSR];
++   const uint64_t se1_far = fault->registers[DRM_THAMES_REG_SE1_FAR];
++   const uint64_t se1_fsr = fault->registers[DRM_THAMES_REG_SE1_FSR];
++
++   mesa_loge("  SE0_FAR 0x%" PRIx64 " SE0_FSR 0x%" PRIx64
++             " SE1_FAR 0x%" PRIx64 " SE1_FSR 0x%" PRIx64,
++             se0_far, se0_fsr, se1_far, se1_fsr);
++   report_stream_fault(0, se0_far, se0_fsr);
++   report_stream_fault(1, se1_far, se1_fsr);
++}
++
++static void
++report_kernel_pc(const struct thames_subgraph *subgraph, const char *name,
++                 uint64_t pc)
++{
++   const uint64_t kernel_start = thames_resource(subgraph->kernel_rsrc)->iova;
++   const uint64_t kernel_end = kernel_start + subgraph->kernel_bytes;
++
++   if (pc >= kernel_start && pc < kernel_end)
++      mesa_loge("  %s: kernel + 0x%" PRIx64, name, pc - kernel_start);
++   else
++      mesa_loge("  %s: 0x%" PRIx64 ", outside the kernel", name, pc);
++}
++
++static void
++report_fault_registers(struct thames_subgraph *subgraph,
++                       const struct drm_thames_job_fault *fault)
++{
++   const uint64_t ierr = fault->registers[DRM_THAMES_REG_IERR];
++   const uint64_t iear = fault->registers[DRM_THAMES_REG_IEAR];
++   const uint64_t iesr = fault->registers[DRM_THAMES_REG_IESR];
++   const uint64_t nrp = fault->registers[DRM_THAMES_REG_NRP];
++   const uint64_t ntsr = fault->registers[DRM_THAMES_REG_NTSR];
++   const struct c7x_exception_state exception = {ierr, iesr};
++   const unsigned cxm = ntsr & THAMES_TSR_CXM_MASK;
++
++   mesa_loge("  IERR 0x%" PRIx64 " IEAR 0x%" PRIx64 " IESR 0x%" PRIx64
++             " NRP 0x%" PRIx64 " NTSR 0x%" PRIx64,
++             ierr, iear, iesr, nrp, ntsr);
++   report_stream_faults(fault);
++
++   c7x_exception_log_internal(exception);
++
++   if (ierr & Exception_IERRPFX) {
++      report_page_fault_status(iesr);
++      report_faulting_address(subgraph, iear);
++   }
++
++   report_kernel_pc(subgraph, "faulting PC", nrp);
++
++   mesa_loge("  mode: %s", get_execution_mode_name(cxm));
++}
++
++static void
++report_timeout_registers(struct thames_subgraph *subgraph,
++                         const struct drm_thames_job_fault *fault)
++{
++   const uint64_t nrp = fault->registers[DRM_THAMES_REG_NRP];
++   const uint64_t ntsr = fault->registers[DRM_THAMES_REG_NTSR];
++   const unsigned cxm = ntsr & THAMES_TSR_CXM_MASK;
++
++   mesa_loge("  NRP 0x%" PRIx64 " NTSR 0x%" PRIx64, nrp, ntsr);
++   report_stream_faults(fault);
++   report_kernel_pc(subgraph, "PC", nrp);
++   mesa_loge("  mode: %s", get_execution_mode_name(cxm));
++}
++
++static bool
++report_job_fault(struct thames_subgraph *subgraph)
++{
++   struct drm_thames_job_fault fault = {0};
++   struct drm_thames_dev_query query = {0};
++
++   fault.job = subgraph->job_handle;
++
++   query.type = DRM_THAMES_DEV_QUERY_JOB_FAULT;
++   query.size = sizeof(fault);
++   query.pointer = (uintptr_t)&fault;
++
++   if (drmIoctl(subgraph->fd, DRM_IOCTL_THAMES_DEV_QUERY, &query) < 0) {
++      if (errno != ENOENT) {
++         const char *error = strerror(errno);
++
++         mesa_loge("querying the fault of job %u failed: %s",
++                   subgraph->job_handle, error);
++      }
++      return false;
++   }
++
++   switch (fault.kind) {
++   case DRM_THAMES_FAULT_KERNEL:
++      mesa_loge("this subgraph's job failed on the NPU: a kernel's "
++                "exception");
++      report_fault_registers(subgraph, &fault);
++      break;
++   case DRM_THAMES_FAULT_FIRMWARE:
++      mesa_loge("this subgraph's job failed on the NPU: the firmware's "
++                "exception");
++      report_fault_registers(subgraph, &fault);
++      break;
++   case DRM_THAMES_FAULT_TIMEOUT:
++      mesa_loge("this subgraph's job failed on the NPU: the device's job "
++                "timeout");
++      report_timeout_registers(subgraph, &fault);
++      break;
++   default:
++      mesa_loge("this subgraph's job failed on the NPU: fault kind %u",
++                fault.kind);
++      break;
++   }
++
++   return true;
++}
++
++bool
++thames_fault_report(struct thames_subgraph *subgraph, uint32_t result)
++{
++   if (!subgraph->submit_error && report_job_fault(subgraph))
++      return true;
++
++   if (result == THAMES_RESULT_NOT_RUN) {
++      report_job_not_run(subgraph);
++      return true;
++   }
++
++   if (result) {
++      mesa_loge("this subgraph failed on the NPU with status %u", result);
++      return true;
++   }
++
++   return false;
++}
+diff --git a/src/gallium/drivers/thames/thames_fault.h b/src/gallium/drivers/thames/thames_fault.h
+new file mode 100644
+index 0000000..4252cda
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_fault.h
+@@ -0,0 +1,16 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_FAULT_H
++#define THAMES_FAULT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct thames_subgraph;
++
++bool thames_fault_report(struct thames_subgraph *subgraph, uint32_t result);
++
++#endif /* THAMES_FAULT_H */
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index f001a2b..5df0e31 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -17,6 +17,7 @@
+ #include "codegen/thames_codegen.h"
+ #include "thames_arena.h"
+ #include "thames_device.h"
++#include "thames_fault.h"
+ #include "thames_l2.h"
+ #include "thames_lower.h"
+ #include "thames_ml.h"
+@@ -552,6 +553,8 @@ thames_ml_subgraph_invoke(struct pipe_context *pcontext,
+    uint8_t *io;
+    bool copied;
+ 
++   subgraph->submit_error = 0;
++
+    if (!subgraph->params_rsrc && !thames_subgraph_prepare(pcontext, subgraph))
+       return;
+ 
+@@ -591,6 +594,7 @@ thames_ml_subgraph_invoke(struct pipe_context *pcontext,
+    subgraph->submit_ns = os_time_get_nano();
+ 
+    if (drmIoctl(screen->fd, DRM_IOCTL_THAMES_JOB_SUBMIT, &submit) < 0) {
++      subgraph->submit_error = errno;
+       mesa_loge("submitting a job to the NPU failed: %s", strerror(errno));
+       return;
+    }
+@@ -684,14 +688,7 @@ thames_report_status(struct pipe_context *pcontext,
+           input_us, compute_us);
+    }
+ 
+-   if (status->result == THAMES_RESULT_NOT_RUN) {
+-      mesa_loge("the NPU did not run this subgraph's kernel; its outputs hold "
+-                "whatever they held before");
+-   } else if (status->result) {
+-      mesa_loge("this subgraph failed on the NPU with "
+-                "status %u",
+-                status->result);
+-   } else {
++   if (!thames_fault_report(subgraph, status->result)) {
+       const unsigned clock_mhz = thames_subgraph_get_core_info(subgraph)->clock_mhz;
+       const uint64_t cycles = status->exit_tsc - status->entry_tsc;
+       const uint64_t microseconds = cycles / clock_mhz;
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index 4012c40..b9298a6 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -73,6 +73,7 @@ struct thames_subgraph {
+    uint32_t job_handle;
+    uint32_t sync_handle;
+    uint64_t sync_point;
++   int submit_error;
+ 
+    struct pipe_resource *kernel_rsrc;
+ 
+-- 
+2.55.0
+

@@ -1,0 +1,151 @@
+From f3a2e8d4d244b9c5c5153ba14b37a74f01480ac0 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 14 Oct 2026 10:42:39 +0200
+Subject: [PATCH 55/59] thames: Copy the depthwise constants to L2
+
+This gives a nice performance boost for those depthwise convolutions
+that are big enough.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_dw_coefs.c  |  1 +
+ .../drivers/thames/codegen/thames_dw_emit.c   |  9 +++++++++
+ src/gallium/drivers/thames/thames_arena.c     | 19 ++++++++++++++++---
+ src/gallium/drivers/thames/thames_lower.c     |  3 +++
+ src/gallium/drivers/thames/thames_operation.h |  2 ++
+ 5 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_coefs.c b/src/gallium/drivers/thames/codegen/thames_dw_coefs.c
+index a686cb9..b47071e 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_coefs.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_coefs.c
+@@ -106,6 +106,7 @@ thames_dw_build_coefs(struct thames_subgraph *subgraph, struct thames_operation
+    conv->coefs.bias_offset = thames_allocate_constants(subgraph, bias_size, THAMES_VECTOR_SIZE);
+    conv->coefs.scale_offset = thames_allocate_constants(subgraph, operation->ofm.channels, THAMES_VECTOR_SIZE);
+    conv->coefs.shift_offset = thames_allocate_constants(subgraph, operation->ofm.channels, THAMES_VECTOR_SIZE);
++   conv->coefs_size = subgraph->constants_size - conv->coefs.weights_offset;
+ 
+    requants = calloc(operation->ofm.channels, sizeof(*requants));
+    folded_bias = calloc(operation->ofm.channels, sizeof(*folded_bias));
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_emit.c b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+index 3847a9c..ff676c2 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_emit.c
+@@ -10,6 +10,7 @@
+ 
+ #include "../thames_l2.h"
+ #include "../thames_ml.h"
++#include "../thames_transfer.h"
+ #include "thames_codegen.h"
+ #include "thames_dw_priv.h"
+ #include "thames_emit.h"
+@@ -428,6 +429,14 @@ thames_compile_dw(struct thames_subgraph *subgraph,
+    emitter.buf = kernel;
+    emitter.copy_cycle_offset = operation->conv.copy_cycle_offset;
+ 
++   if (operation->conv.panel.transferred) {
++      thames_transfer_add_panel(subgraph, &operation->conv, operation->conv.coefs_size);
++      thames_transfer_emit_trigger(&emitter, subgraph,
++                                   operation->conv.panel.channel);
++      thames_transfer_emit_wait(&emitter, subgraph, operation->conv.panel.channel,
++                                operation->conv.panel.queued_behind);
++   }
++
+    switch (dw_choose_walk(operation)) {
+    case DW_WALK_NARROW:
+       thames_dw_emit_narrow(&emitter, subgraph, operation, &chunk, input,
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+index 8831e33..ba03a5a 100644
+--- a/src/gallium/drivers/thames/thames_arena.c
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -269,9 +269,16 @@ find_first_conv(struct thames_subgraph *subgraph)
+    return NULL;
+ }
+ 
++static bool
++block_follows_tile(const struct thames_operation *operation)
++{
++   return operation->conv.depthwise;
++}
++
+ static unsigned
+ append_block_intervals(struct thames_subgraph *subgraph,
+-                       struct slot_interval *slots, unsigned count)
++                       struct slot_interval *slots, unsigned count,
++                       bool after_tiles)
+ {
+    unsigned at = 0;
+ 
+@@ -279,7 +286,7 @@ append_block_intervals(struct thames_subgraph *subgraph,
+       return count;
+ 
+    util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
+-      const bool block_placed_now = operation->type == THAMES_OPERATION_TYPE_CONV && operation->conv.panel.range.size;
++      const bool block_placed_now = operation->type == THAMES_OPERATION_TYPE_CONV && operation->conv.panel.range.size && block_follows_tile(operation) == after_tiles;
+ 
+       if (block_placed_now) {
+          slots[count].address_range = &operation->conv.panel.range;
+@@ -442,12 +449,15 @@ place_resident_slots(struct thames_subgraph *subgraph)
+       considered[i] =
+          thames_tensor_is_host_edge(subgraph, slots[i].tensor);
+ 
+-   count = append_block_intervals(subgraph, slots, count);
++   count = append_block_intervals(subgraph, slots, count, false);
+    place_slot_rounds(slots, considered, count, base, arena_size);
+ 
+    count = append_tile_intervals(subgraph, slots, count);
+    place_slot_rounds(slots, considered, count, base, arena_size);
+ 
++   count = append_block_intervals(subgraph, slots, count, true);
++   place_slot_rounds(slots, considered, count, base, arena_size);
++
+    free(slots);
+    free(considered);
+ }
+@@ -522,6 +532,9 @@ choose_triggered_transfers(struct thames_subgraph *subgraph)
+ 
+       const unsigned panel = triggered++;
+ 
++      if (operation->conv.depthwise)
++         continue;
++
+       if (transfers < caps->max_transfers &&
+           can_walk_tile(subgraph, operation, panel)) {
+          operation->conv.tile.transferred = true;
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 3ff591b..ced9163 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -12,6 +12,7 @@
+ 
+ #include "codegen/thames_codegen.h"
+ #include "codegen/thames_coefs.h"
++#include "thames_l2.h"
+ #include "thames_lower.h"
+ 
+ #define THAMES_TRANSPOSE_BLOCK (THAMES_VECTOR_SIZE * THAMES_VECTOR_SIZE)
+@@ -685,6 +686,8 @@ lower_dw(struct thames_subgraph *subgraph,
+    operation.scratch_size = calc_tile_scratch_size(subgraph, conv->tile.range.size);
+ 
+    thames_dw_build_coefs(subgraph, &operation, input, output);
++   conv->panel.range.size =
++      ALIGN_POT(conv->coefs_size, THAMES_L2_SLOT_ALIGN);
+    conv->panel.range.region = THAMES_REGION_CONSTANTS;
+    conv->panel.range.offset = conv->coefs.weights_offset;
+ 
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 66d429d..d0fd69c 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -128,6 +128,8 @@ struct thames_conv {
+ 
+    unsigned output_plane_pitch;
+ 
++   unsigned coefs_size;
++
+    unsigned taps;
+ 
+    enum conv_walk walk;
+-- 
+2.55.0
+

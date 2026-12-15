@@ -1,0 +1,237 @@
+From 4012bb6905009a542bbc9570fff291d73228f841 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 11/59] thames: Introduce lowering loop
+
+Though we don't have any operations to lower yet.
+
+Also register the edge tensors with the right layout.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/meson.build        |  1 +
+ src/gallium/drivers/thames/thames_lower.c     | 88 +++++++++++++++++++
+ src/gallium/drivers/thames/thames_lower.h     | 15 ++++
+ src/gallium/drivers/thames/thames_ml.c        | 11 +++
+ src/gallium/drivers/thames/thames_ml.h        | 10 +++
+ src/gallium/drivers/thames/thames_operation.h | 35 ++++++++
+ 6 files changed, 160 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/thames_lower.c
+ create mode 100644 src/gallium/drivers/thames/thames_lower.h
+ create mode 100644 src/gallium/drivers/thames/thames_operation.h
+
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 544c5b6..3673355 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -3,6 +3,7 @@
+ 
+ files_thames = files(
+   'thames_device.c',
++  'thames_lower.c',
+   'thames_ml.c',
+ )
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+new file mode 100644
+index 0000000..36ae0e9
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -0,0 +1,88 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++
++#include "util/macros.h"
++
++#include "pipe/p_state.h"
++
++#include "thames_lower.h"
++
++static bool
++frontend_produces(const struct pipe_ml_operation *poperations, unsigned count,
++                  unsigned index)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (poperations[i].output_tensors[0]->index == index)
++         return true;
++
++   return false;
++}
++
++static void
++copy_shape(struct thames_shape *shape, const struct pipe_tensor *ptensor)
++{
++   shape->height = ptensor->dims[1];
++   shape->width = ptensor->dims[2];
++   shape->channels = ptensor->dims[3];
++}
++
++static void
++copy_tensor_shape(struct thames_tensor *tensor, const struct pipe_tensor *ptensor,
++                  enum thames_layout layout)
++{
++   tensor->layout = layout;
++   copy_shape(&tensor->shape, ptensor);
++}
++
++static void
++register_tensor(struct thames_subgraph *subgraph, unsigned index,
++                const struct pipe_tensor *ptensor,
++                enum thames_layout layout)
++{
++   struct thames_tensor tensor = {0};
++
++   assert(!thames_find_tensor(subgraph, index));
++
++   tensor.index = index;
++   copy_tensor_shape(&tensor, ptensor, layout);
++   tensor.zero_point = ptensor->zero_point;
++   tensor.scale = ptensor->scale;
++
++   tensor.is_external_output = ptensor->is_external_output;
++
++   util_dynarray_append(&subgraph->tensors, tensor);
++}
++
++static void
++register_edges(struct thames_subgraph *subgraph,
++               const struct pipe_ml_operation *poperations, unsigned count)
++{
++   for (unsigned i = 0; i < count; i++) {
++      const struct pipe_ml_operation *poperation = &poperations[i];
++
++      for (unsigned j = 0; j < poperation->input_count; j++) {
++         const struct pipe_tensor *ptensor = poperation->input_tensors[j];
++         const unsigned index = ptensor->index;
++         bool produced = frontend_produces(poperations, count, index);
++         bool registered = thames_find_tensor(subgraph, index) != NULL;
++
++         if (!produced && !registered)
++            register_tensor(subgraph, index, ptensor, THAMES_LAYOUT_NHWC);
++      }
++
++      if (poperation->output_tensors[0]->is_external_output)
++         register_tensor(subgraph, poperation->output_tensors[0]->index,
++                         poperation->output_tensors[0], THAMES_LAYOUT_NHWC);
++   }
++}
++
++void
++thames_lower_graph(struct thames_subgraph *subgraph,
++                   const struct pipe_ml_operation *poperations, unsigned count)
++{
++   register_edges(subgraph, poperations, count);
++}
+diff --git a/src/gallium/drivers/thames/thames_lower.h b/src/gallium/drivers/thames/thames_lower.h
+new file mode 100644
+index 0000000..c425f3b
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_lower.h
+@@ -0,0 +1,15 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_LOWER_H
++#define THAMES_LOWER_H
++
++#include "thames_ml.h"
++
++void thames_lower_graph(struct thames_subgraph *subgraph,
++                        const struct pipe_ml_operation *poperations,
++                        unsigned count);
++
++#endif /* THAMES_LOWER_H */
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 28ac6cd..70face5 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -5,6 +5,17 @@
+ 
+ #include "thames_ml.h"
+ 
++struct thames_tensor *
++thames_find_tensor(struct thames_subgraph *subgraph, unsigned index)
++{
++   util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
++      if (tensor->index == index)
++         return tensor;
++   }
++
++   return NULL;
++}
++
+ bool
+ thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                               const struct pipe_ml_operation *operation)
+diff --git a/src/gallium/drivers/thames/thames_ml.h b/src/gallium/drivers/thames/thames_ml.h
+index 6c541da..56c01d3 100644
+--- a/src/gallium/drivers/thames/thames_ml.h
++++ b/src/gallium/drivers/thames/thames_ml.h
+@@ -6,7 +6,17 @@
+ #ifndef THAMES_ML_H
+ #define THAMES_ML_H
+ 
++#include "util/u_dynarray.h"
++
+ #include "thames_device.h"
++#include "thames_operation.h"
++
++struct thames_subgraph {
++   struct util_dynarray tensors;
++};
++
++struct thames_tensor *thames_find_tensor(struct thames_subgraph *subgraph,
++                                         unsigned index);
+ 
+ bool thames_ml_operation_supported(struct pipe_ml_device *pdevice,
+                                    const struct pipe_ml_operation *operation);
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+new file mode 100644
+index 0000000..25ee1ff
+--- /dev/null
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -0,0 +1,35 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_OPERATION_H
++#define THAMES_OPERATION_H
++
++#include <stdbool.h>
++
++enum thames_layout {
++   THAMES_LAYOUT_NHWC,
++   THAMES_LAYOUT_NCHW,
++};
++
++struct thames_shape {
++   unsigned height;
++   unsigned width;
++   unsigned channels;
++};
++
++struct thames_tensor {
++   unsigned index;
++
++   struct thames_shape shape;
++
++   enum thames_layout layout;
++
++   int zero_point;
++   float scale;
++
++   bool is_external_output;
++};
++
++#endif /* THAMES_OPERATION_H */
+-- 
+2.55.0
+

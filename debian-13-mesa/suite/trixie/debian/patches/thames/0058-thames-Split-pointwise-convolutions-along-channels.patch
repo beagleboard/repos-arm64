@@ -1,0 +1,551 @@
+From c2830a47f34d02da107819fd7452efb2f7751f5e Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 25 Nov 2026 09:23:45 +0100
+Subject: [PATCH 58/59] thames: Split pointwise convolutions along channels
+
+If they are too big for their whole weights to fit in L2.
+
+The weights are sliced and the operations pertaining to that slice are
+computed, then move to the next slice.
+
+This allows us to run big pointwise convolutions without having to
+resort to repeated reading from DDR memory.
+
+Generated-by: LLM
+---
+ .../drivers/thames/ci/thames-j722s-fails.txt  |  1 -
+ .../thames/codegen/thames_conv_config.c       | 44 +++++----
+ .../drivers/thames/codegen/thames_conv_emit.c | 91 +++++++++++++------
+ .../drivers/thames/codegen/thames_conv_priv.h | 21 ++++-
+ src/gallium/drivers/thames/thames_arena.c     | 66 ++++++++++++++
+ src/gallium/drivers/thames/thames_lower.c     |  1 +
+ src/gallium/drivers/thames/thames_operation.h | 17 ++++
+ src/gallium/drivers/thames/thames_transfer.c  | 17 +++-
+ 8 files changed, 207 insertions(+), 51 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/ci/thames-j722s-fails.txt b/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+index 3689ed4..9ba8174 100644
+--- a/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
++++ b/src/gallium/drivers/thames/ci/thames-j722s-fails.txt
+@@ -1,4 +1,3 @@
+-teflon/wav2letter.0019,Fail
+ teflon/wav2letter.whole,Fail
+ teflon/movenet_lightning.whole,Fail
+ teflon/movenet_thunder.whole,Fail
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index 9f195ad..d50fb72 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -34,10 +34,11 @@ build_chunk_body(struct conv_chunk *chunk, const struct thames_operation *operat
+ 
+ static void
+ build_weights_template(__SE_TEMPLATE_v2 *template, const struct thames_operation *operation,
+-                       unsigned pixel_blocks)
++                       const struct conv_slice *slice, unsigned pixel_blocks)
+ {
+    const struct thames_conv *conv = &operation->conv;
+-   const unsigned last_row = (operation->ofm.channels - 1u) * conv->panel_pitch;
++   const unsigned channels = conv_count_channels_from_slice(operation, slice);
++   const unsigned last_row = (channels - 1u) * conv->panel_pitch;
+ 
+    template->ICNT0 = MIN2(conv->taps, THAMES_CONV_MMA_VECTOR);
+    template->ICNT1 = THAMES_CONV_BANK_ROWS;
+@@ -45,7 +46,7 @@ build_weights_template(__SE_TEMPLATE_v2 *template, const struct thames_operation
+    template->ICNT2 = conv->input_banks;
+    template->DIM2 = THAMES_CONV_MMA_VECTOR;
+    template->ICNT3 = pixel_blocks;
+-   template->ICNT4 = conv->channel_groups;
++   template->ICNT4 = slice->groups;
+    template->DIM4 = THAMES_CONV_BANK_ROWS * conv->panel_pitch;
+    template->ICNT5 = 1;
+ 
+@@ -65,6 +66,7 @@ build_weights_template(__SE_TEMPLATE_v2 *template, const struct thames_operation
+ 
+ static void
+ build_pointwise_activations_template(__SE_TEMPLATE_v2 *template, const struct thames_operation *operation,
++                                     const struct conv_slice *slice,
+                                      const struct thames_tensor *input, unsigned pixels,
+                                      unsigned pixel_blocks)
+ {
+@@ -82,7 +84,7 @@ build_pointwise_activations_template(__SE_TEMPLATE_v2 *template, const struct th
+    template->DIM3 = conv->tile_pitch;
+    template->ICNT4 = pixel_blocks;
+    template->DIM4 = THAMES_CONV_MMA_VECTOR;
+-   template->ICNT5 = conv->channel_groups;
++   template->ICNT5 = slice->groups;
+ 
+    template->DECDIM1 = __SE_DECDIM_DIM4;
+    template->DECDIM1SD = __SE_DECDIMSD_DIM2;
+@@ -114,6 +116,7 @@ build_pointwise_activations_template(__SE_TEMPLATE_v2 *template, const struct th
+ static void
+ build_windowed_activations_template(__SE_TEMPLATE_v2 *template,
+                                     const struct thames_operation *operation,
++                                    const struct conv_slice *slice,
+                                     const struct thames_tensor *input,
+                                     unsigned pixels, unsigned pixel_blocks)
+ {
+@@ -135,7 +138,7 @@ build_windowed_activations_template(__SE_TEMPLATE_v2 *template,
+    template->DIM3 = conv->tile_pitch;
+    template->ICNT4 = pixel_blocks;
+    template->DIM4 = THAMES_CONV_MMA_VECTOR;
+-   template->ICNT5 = conv->channel_groups;
++   template->ICNT5 = slice->groups;
+ 
+    template->DECDIM1 = __SE_DECDIM_DIM4;
+    template->DECDIM1SD = __SE_DECDIMSD_DIM2;
+@@ -168,11 +171,13 @@ build_windowed_activations_template(__SE_TEMPLATE_v2 *template,
+ 
+ static void
+ build_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *operation,
++                     const struct conv_slice *slice,
+                      const struct thames_tensor *output, unsigned pixels,
+                      unsigned pixel_blocks)
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned plane_stride = thames_tensor_get_plane_stride(output);
++   const unsigned channels = conv_count_channels_from_slice(operation, slice);
+ 
+    template->ICNT0 = THAMES_CONV_MMA_VECTOR;
+    template->ICNT1 = THAMES_CONV_BANK_ROWS;
+@@ -181,7 +186,7 @@ build_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *
+    template->DIM2 = THAMES_CONV_MMA_VECTOR;
+    template->ICNT3 = pixel_blocks;
+    template->DIM3 = THAMES_CONV_MMA_VECTOR;
+-   template->ICNT4 = conv->channel_groups;
++   template->ICNT4 = slice->groups;
+    template->DIM4 = plane_stride * THAMES_CONV_BANK_ROWS;
+ 
+    if (conv->input_banks > 1u) {
+@@ -197,7 +202,7 @@ build_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *
+ 
+    template->DECDIM3 = __SA_DECDIM_DIM4;
+    template->DECDIM3SD = __SA_DECDIMSD_DIM1;
+-   template->DECDIM3_WIDTH = plane_stride * operation->ofm.channels;
++   template->DECDIM3_WIDTH = plane_stride * channels;
+ 
+    template->VECLEN = __SA_VECLEN_32ELEMS;
+    template->DIMFMT = __SA_DIMFMT_5D;
+@@ -555,32 +560,34 @@ build_chunk_configs(struct thames_subgraph *subgraph,
+                     const struct thames_operation *operation,
+                     struct conv_chunk *chunk,
+                     const struct thames_tensor *input,
+-                    const struct thames_tensor *output, unsigned pixels)
++                    const struct thames_tensor *output,
++                    const struct conv_slice *slice, unsigned pixels)
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned pixel_blocks = conv_calc_pixel_blocks(pixels);
+    const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++   const unsigned channels = conv_count_channels_from_slice(operation, slice);
+    struct conv_configs *configs;
+ 
+-   build_chunk_body(chunk, operation, pixel_blocks, conv->channel_groups);
++   build_chunk_body(chunk, operation, pixel_blocks, slice->groups);
+    chunk->tile_vectors = operation->ifm.channels * pixel_blocks;
+ 
+    configs = alloc_conv_configs(subgraph, chunk);
+ 
+-   build_weights_template(&configs->weights_template, operation, pixel_blocks);
++   build_weights_template(&configs->weights_template, operation, slice, pixel_blocks);
+ 
+    if (conv->walk == CONV_WALK_POINTWISE) {
+-      build_pointwise_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
++      build_pointwise_activations_template(&configs->activations_template, operation, slice, input, pixels, pixel_blocks);
+    } else {
+       chunk->fill = (unsigned)(uint8_t)input->zero_point;
+       chunk->activations_offset = -(int)conv_calc_window_reach(operation, row_pitch);
+-      build_windowed_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
++      build_windowed_activations_template(&configs->activations_template, operation, slice, input, pixels, pixel_blocks);
+    }
+ 
+-   build_store_template(&configs->store_template, operation, output, pixels, pixel_blocks);
++   build_store_template(&configs->store_template, operation, slice, output, pixels, pixel_blocks);
+ 
+-   build_table_template(&configs->bias_table_template, conv, conv->channel_groups, operation->ofm.channels, CONV_BIAS_ROW, __SA_VECLEN_8ELEMS);
+-   build_table_template(&configs->scale_table_template, conv, conv->channel_groups, operation->ofm.channels, THAMES_CONV_BANK_ROWS, __SA_VECLEN_32ELEMS);
++   build_table_template(&configs->bias_table_template, conv, slice->groups, channels, CONV_BIAS_ROW, __SA_VECLEN_8ELEMS);
++   build_table_template(&configs->scale_table_template, conv, slice->groups, channels, THAMES_CONV_BANK_ROWS, __SA_VECLEN_32ELEMS);
+ 
+    build_mma_config(&configs->mma_config, conv);
+ 
+@@ -592,7 +599,8 @@ thames_conv_build_configs(struct thames_subgraph *subgraph,
+                           const struct thames_operation *operation,
+                           struct conv_chunk *chunks,
+                           const struct thames_tensor *input,
+-                          const struct thames_tensor *output)
++                          const struct thames_tensor *output,
++                          const struct conv_slice *slice)
+ {
+    const struct thames_conv *conv = &operation->conv;
+    struct conv_chunk *full = &chunks[CONV_CHUNK_FULL];
+@@ -608,9 +616,9 @@ thames_conv_build_configs(struct thames_subgraph *subgraph,
+       if (conv->walk == CONV_WALK_POINTWISE)
+          assert(plane_pixels <= THAMES_CONV_BLOCK_PIXELS || plane_pixels >= 2u * THAMES_CONV_BLOCK_PIXELS);
+ 
+-      build_chunk_configs(subgraph, operation, full, input, output, conv->chunk_pixels);
++      build_chunk_configs(subgraph, operation, full, input, output, slice, conv->chunk_pixels);
+ 
+       if (conv->remainder_pixels)
+-         build_chunk_configs(subgraph, operation, remainder, input, output, conv->remainder_pixels);
++         build_chunk_configs(subgraph, operation, remainder, input, output, slice, conv->remainder_pixels);
+    }
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 10a394d..0ab2baf 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -452,18 +452,26 @@ emit_bases(struct thames_emitter *emitter,
+            const struct thames_subgraph *subgraph,
+            const struct thames_operation *operation,
+            const struct thames_tensor *input,
+-           const struct thames_tensor *output)
++           const struct thames_tensor *output,
++           const struct conv_slice *slice)
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const int store_bias = -(int)((conv->input_banks - 1u) * THAMES_CONV_BANK_ROWS);
+    const struct thames_address_range tile_data = thames_conv_get_tile_data(conv);
++   const unsigned bias_row_size = CONV_BIAS_ROW * (unsigned)sizeof(int32_t);
++   const unsigned first_channel = conv_calc_slice_first_channel(slice);
++   const unsigned bias_offset = conv->coefs.bias_offset + slice->first_group * bias_row_size;
++   const unsigned scale_offset = conv->coefs.scale_offset + first_channel;
++   struct thames_address_range store = output->address_range;
++
++   store.offset += first_channel * thames_tensor_get_plane_stride(output);
+ 
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_WEIGHT_BASE, &conv->panel.range);
+-   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, conv->coefs.bias_offset, CONV_REG_BIAS_BASE));
+-   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, conv->coefs.scale_offset, CONV_REG_SCALE_BASE));
++   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, bias_offset, CONV_REG_BIAS_BASE));
++   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, scale_offset, CONV_REG_SCALE_BASE));
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_READ_BASE, &input->address_range);
+    THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_TILE_BASE, &tile_data);
+-   THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_STORE_BASE, &output->address_range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(CONV_REG_STORE_BASE, &store);
+ 
+    if (conv->input_banks > 1u)
+       EMIT(ADDD_I(D1, CONV_REG_STORE_BASE, store_bias, CONV_REG_STORE_BASE));
+@@ -489,6 +497,25 @@ thames_conv_emit_closes(struct thames_emitter *emitter)
+    EMIT(HWACLOSE(S1));
+ }
+ 
++static void
++emit_panel_fill(struct thames_emitter *emitter,
++                const struct thames_subgraph *subgraph,
++                const struct thames_operation *operation)
++{
++   const struct thames_conv *conv = &operation->conv;
++
++   thames_transfer_emit_trigger(emitter, subgraph, conv->panel.channel);
++
++   if (conv->panel_slices > 1u) {
++      thames_emit_tile_event_wait(emitter);
++   } else {
++      if (conv->tile.triggered)
++         thames_conv_emit_tile_pulse(emitter, subgraph, operation);
++      thames_transfer_emit_wait(emitter, subgraph, conv->panel.channel,
++                                conv->panel.queued_behind);
++   }
++}
++
+ void
+ thames_compile_conv(struct thames_subgraph *subgraph,
+                     struct thames_operation *operation,
+@@ -499,6 +526,7 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+    const struct thames_tensor *output;
+    struct thames_emitter emitter = {0};
+    struct conv_chunk chunks[CONV_CHUNK_KINDS] = {0};
++   const unsigned slice_groups = conv->channel_groups / conv->panel_slices;
+ 
+    input = thames_find_tensor(subgraph, operation->input_idx[0]);
+    output = thames_find_tensor(subgraph, operation->output_idx);
+@@ -507,37 +535,42 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+    assert(thames_tensor_is_host_edge(subgraph, input) == conv->input_is_nhwc);
+    assert(!thames_tensor_is_host_edge(subgraph, output));
+ 
+-   thames_conv_build_configs(subgraph, operation, chunks, input, output);
+-   operation->constants_slot = chunks[CONV_CHUNK_FULL].configs;
+-   operation->constants_size = subgraph->constants_size - operation->constants_slot;
+-
+    emitter.buf = kernel;
+    emitter.copy_cycle_offset = conv->copy_cycle_offset;
+ 
+-   if (conv->panel.transferred) {
+-      thames_transfer_add_panel(subgraph, conv, conv->panel_size);
+-      thames_transfer_emit_trigger(&emitter, subgraph,
+-                                   conv->panel.channel);
+-      if (conv->tile.triggered)
+-         thames_conv_emit_tile_pulse(&emitter, subgraph, operation);
+-      thames_transfer_emit_wait(&emitter, subgraph, conv->panel.channel,
+-                                conv->panel.queued_behind);
+-   }
++   if (conv->panel.transferred)
++      thames_transfer_add_panel(subgraph, conv, conv->panel.range.size);
+ 
+    if (conv->tile.transferred)
+       transfer_tile(subgraph, operation, input);
+ 
+-   emit_bases(&emitter, subgraph, operation, input, output);
+-
+-   switch (conv->walk) {
+-   case CONV_WALK_POINTWISE:
+-      thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
+-      break;
+-   case CONV_WALK_WINDOWED:
+-      thames_conv_emit_windowed(&emitter, subgraph, operation, chunks);
+-      break;
+-   case CONV_WALK_STRIDED:
+-      thames_conv_emit_strided(&emitter, operation, chunks, input, output);
+-      break;
++   for (unsigned first_group = 0; first_group < conv->channel_groups; first_group += slice_groups) {
++      const struct conv_slice slice = {
++         .first_group = first_group,
++         .groups = slice_groups,
++      };
++
++      thames_conv_build_configs(subgraph, operation, chunks, input, output, &slice);
++      if (first_group == 0)
++         operation->constants_slot = chunks[CONV_CHUNK_FULL].configs;
++
++      if (conv->panel.transferred)
++         emit_panel_fill(&emitter, subgraph, operation);
++
++      emit_bases(&emitter, subgraph, operation, input, output, &slice);
++
++      switch (conv->walk) {
++      case CONV_WALK_POINTWISE:
++         thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
++         break;
++      case CONV_WALK_WINDOWED:
++         thames_conv_emit_windowed(&emitter, subgraph, operation, chunks);
++         break;
++      case CONV_WALK_STRIDED:
++         thames_conv_emit_strided(&emitter, operation, chunks, input, output);
++         break;
++      }
+    }
++
++   operation->constants_size = subgraph->constants_size - operation->constants_slot;
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index 3ef6c20..a12a486 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -113,6 +113,11 @@ struct conv_chunk {
+    unsigned skipped_stores;
+ };
+ 
++struct conv_slice {
++   unsigned first_group;
++   unsigned groups;
++};
++
+ struct conv_configs {
+    alignas(CONV_CONFIG_SIZE) __SE_TEMPLATE_v2 weights_template;
+    __SE_TEMPLATE_v2 activations_template;
+@@ -144,6 +149,19 @@ conv_calc_pixel_blocks(unsigned pixels)
+    return DIV_ROUND_UP(pixels, THAMES_CONV_BLOCK_PIXELS);
+ }
+ 
++static inline unsigned
++conv_calc_slice_first_channel(const struct conv_slice *slice)
++{
++   return slice->first_group * THAMES_CONV_BANK_ROWS;
++}
++
++static inline unsigned
++conv_count_channels_from_slice(const struct thames_operation *operation,
++                               const struct conv_slice *slice)
++{
++   return operation->ofm.channels - conv_calc_slice_first_channel(slice);
++}
++
+ static inline unsigned
+ conv_calc_chunk_stores(const struct thames_conv *conv, unsigned blocks)
+ {
+@@ -163,7 +181,8 @@ void thames_conv_build_configs(struct thames_subgraph *subgraph,
+                                const struct thames_operation *operation,
+                                struct conv_chunk *chunks,
+                                const struct thames_tensor *input,
+-                               const struct thames_tensor *output);
++                               const struct thames_tensor *output,
++                               const struct conv_slice *slice);
+ 
+ void thames_conv_emit_body(struct thames_emitter *emitter,
+                            const struct conv_chunk *chunk);
+diff --git a/src/gallium/drivers/thames/thames_arena.c b/src/gallium/drivers/thames/thames_arena.c
+index ba03a5a..1a20351 100644
+--- a/src/gallium/drivers/thames/thames_arena.c
++++ b/src/gallium/drivers/thames/thames_arena.c
+@@ -406,6 +406,68 @@ place_slot_rounds(struct slot_interval *slots, bool *considered,
+    }
+ }
+ 
++static bool
++panel_can_be_sliced(const struct thames_operation *operation)
++{
++   const struct thames_conv *conv = &operation->conv;
++
++   if (operation->type != THAMES_OPERATION_TYPE_CONV || conv->depthwise)
++      return false;
++
++   if (conv->walk != CONV_WALK_POINTWISE || conv->tile.transferred)
++      return false;
++
++   return !thames_address_range_is_in_l2(&conv->panel.range);
++}
++
++static unsigned
++find_panel_slot(const struct slot_interval *slots, unsigned count,
++                const struct thames_conv *conv)
++{
++   for (unsigned i = 0; i < count; i++) {
++      if (slots[i].address_range == &conv->panel.range)
++         return i;
++   }
++
++   UNREACHABLE("a panel without a slot");
++}
++
++static void
++slice_spilled_panels(struct thames_subgraph *subgraph,
++                     struct slot_interval *slots, bool *considered,
++                     unsigned count, unsigned base, unsigned arena_size)
++{
++   if (!thames_transfer_can_carry(thames_subgraph_get_caps(subgraph)))
++      return;
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation, operation) {
++      struct thames_conv *conv = &operation->conv;
++      unsigned groups;
++      unsigned slot;
++
++      if (!panel_can_be_sliced(operation))
++         continue;
++
++      groups = conv->channel_groups;
++      slot = find_panel_slot(slots, count, conv);
++
++      for (unsigned slices = 2; slices <= groups; slices++) {
++         if (groups % slices)
++            continue;
++
++         slots[slot].reserved = thames_conv_calc_panel_slice_size(conv, slices);
++         considered[slot] = false;
++         place_slot_rounds(slots, considered, count, base, arena_size);
++
++         if (thames_address_range_is_in_l2(&conv->panel.range)) {
++            conv->panel_slices = slices;
++            conv->panel.range.size = slots[slot].reserved;
++            break;
++         }
++      }
++   }
++}
++
+ static void
+ init_tensor_address_ranges(struct thames_subgraph *subgraph)
+ {
+@@ -451,6 +513,7 @@ place_resident_slots(struct thames_subgraph *subgraph)
+ 
+    count = append_block_intervals(subgraph, slots, count, false);
+    place_slot_rounds(slots, considered, count, base, arena_size);
++   slice_spilled_panels(subgraph, slots, considered, count, base, arena_size);
+ 
+    count = append_tile_intervals(subgraph, slots, count);
+    place_slot_rounds(slots, considered, count, base, arena_size);
+@@ -503,6 +566,9 @@ can_walk_tile(const struct thames_subgraph *subgraph,
+    if (!conv->panel.triggered || !thames_conv_can_walk_tiles(conv))
+       return false;
+ 
++   if (conv->panel_slices > 1u)
++      return false;
++
+    if (thames_address_range_is_in_l2(&conv->tile.range))
+       return true;
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 84789bb..a8686b4 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -658,6 +658,7 @@ lower_conv(struct thames_subgraph *subgraph,
+ 
+    operation.scratch_size = calc_tile_scratch_size(subgraph, conv->tile.range.size);
+    conv->panel.range.size = conv->panel_size;
++   conv->panel_slices = 1;
+ 
+    thames_conv_build_coefs(subgraph, &operation, input, output);
+    conv->panel.range.region = THAMES_REGION_CONSTANTS;
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 815342e..ffdf440 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -142,6 +142,7 @@ struct thames_conv {
+    unsigned panel_pitch;
+    unsigned panel_rows;
+    unsigned panel_size;
++   unsigned panel_slices;
+ 
+    unsigned chunk_pixels;
+    unsigned chunk_rows;
+@@ -163,6 +164,22 @@ thames_conv_get_tile_data(const struct thames_conv *conv)
+    return tile_data;
+ }
+ 
++static inline unsigned
++thames_conv_calc_panel_slice_step(const struct thames_conv *conv,
++                                  unsigned slices)
++{
++   return conv->panel_rows / slices * conv->panel_pitch;
++}
++
++static inline unsigned
++thames_conv_calc_panel_slice_size(const struct thames_conv *conv,
++                                  unsigned slices)
++{
++   const unsigned step = thames_conv_calc_panel_slice_step(conv, slices);
++
++   return conv->panel_size - (slices - 1u) * step;
++}
++
+ #define ADD_INPUTS 2u
+ 
+ struct thames_add {
+diff --git a/src/gallium/drivers/thames/thames_transfer.c b/src/gallium/drivers/thames/thames_transfer.c
+index 57cde31..8c00277 100644
+--- a/src/gallium/drivers/thames/thames_transfer.c
++++ b/src/gallium/drivers/thames/thames_transfer.c
+@@ -93,6 +93,12 @@ thames_transfer_add_panel(struct thames_subgraph *subgraph,
+       .group_start = conv->panel.group_start,
+    };
+ 
++   if (conv->panel_slices > 1u) {
++      transfer.tiles = conv->panel_slices;
++      transfer.source.tile_step =
++         thames_conv_calc_panel_slice_step(conv, conv->panel_slices);
++   }
++
+    util_dynarray_append(&subgraph->transfers, transfer);
+ }
+ 
+@@ -124,8 +130,15 @@ thames_transfer_build_record(const struct thames_transfer *transfer,
+    if (transfer->tiles <= 1u)
+       record->words[TRANSFER_WORD_FLAGS] |= TRANSFER_SUPPRESS_EVENT;
+ 
+-   if (transfer->tiles > 1u) {
+-      assert(runs == 1u);
++   if (transfer->tiles > 1u && runs > 1u) {
++      assert(transfer->rows == 1u);
++      record->words[TRANSFER_WORD_ICNT01] = pack_counts(run_size, runs);
++      record->words[TRANSFER_WORD_ICNT23] = pack_counts(transfer->tiles, 1);
++      record->words[TRANSFER_WORD_DIM1] = run_size;
++      record->words[TRANSFER_WORD_DDIM1] = run_size;
++      record->words[TRANSFER_WORD_DIM2] = source->tile_step;
++      record->words[TRANSFER_WORD_DDIM2] = destination->tile_step;
++   } else if (transfer->tiles > 1u) {
+       record->words[TRANSFER_WORD_ICNT01] =
+          pack_counts(transfer->row_size, transfer->rows);
+       record->words[TRANSFER_WORD_ICNT23] = pack_counts(transfer->tiles, 1);
+-- 
+2.55.0
+

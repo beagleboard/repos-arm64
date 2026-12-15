@@ -1,0 +1,80 @@
+From 7d6c4418a521224426c275d9cc79d4597be9bd72 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 41/59] thames: Mark strided 3x3 dense convolutions as
+ supported
+
+Only a small subset right now, covering all those in SSDLite MobileDet.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/thames/thames_lower.c | 40 ++++++++++++++++++-----
+ 1 file changed, 31 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index afdf8a1..3111aee 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -440,13 +440,14 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+       return false;
+    }
+ 
+-   if (poperation->conv.stride_x != 1u) {
+-      DBG("convolution: horizontal stride %u is not 1\n", poperation->conv.stride_x);
++   if (poperation->conv.stride_x != poperation->conv.stride_y) {
++      DBG("convolution: horizontal stride %u differs from vertical stride %u\n",
++          poperation->conv.stride_x, poperation->conv.stride_y);
+       return false;
+    }
+ 
+-   if (poperation->conv.stride_y != 1u) {
+-      DBG("convolution: vertical stride %u is not 1\n", poperation->conv.stride_y);
++   if (pointwise && poperation->conv.stride_x != 1u) {
++      DBG("convolution: 1x1 stride %u is not supported\n", poperation->conv.stride_x);
+       return false;
+    }
+ 
+@@ -459,14 +460,35 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+       }
+    }
+ 
+-   if (pointwise && !conv_is_padded_by(poperation, 0u)) {
+-      DBG("convolution: 1x1 padding is not zero\n");
++   if (three_by_three && poperation->conv.stride_x != 1u && poperation->conv.stride_x != 2u) {
++      DBG("convolution: 3x3 stride %u is neither 1 nor 2\n", poperation->conv.stride_x);
+       return false;
+    }
+ 
+-   if (three_by_three && !conv_is_padded_by(poperation, 1u)) {
+-      DBG("convolution: 3x3 stride 1 padding is not one on every side\n");
+-      return false;
++   if (poperation->conv.stride_x != 1u) {
++      if (output->dims[3] % THAMES_CONV_MMA_VECTOR != 0u) {
++         DBG("convolution: strided output channels %u are not a multiple of %u\n",
++             output->dims[3], THAMES_CONV_MMA_VECTOR);
++         return false;
++      }
++
++      if (poperation->conv.padding_top != 0u || poperation->conv.padding_left != 0u) {
++         DBG("convolution: strided padding top %u left %u is not zero\n",
++             poperation->conv.padding_top, poperation->conv.padding_left);
++         return false;
++      }
++   }
++
++   if (poperation->conv.stride_x == 1u) {
++      if (pointwise && !conv_is_padded_by(poperation, 0u)) {
++         DBG("convolution: 1x1 padding is not zero\n");
++         return false;
++      }
++
++      if (three_by_three && !conv_is_padded_by(poperation, 1u)) {
++         DBG("convolution: 3x3 stride 1 padding is not one on every side\n");
++         return false;
++      }
+    }
+ 
+    if (poperation->conv.dilation_width_factor != 1u) {
+-- 
+2.55.0
+

@@ -1,0 +1,2021 @@
+From ae02ceed022c32a1dc2cb2e2c2489a80b5fa1ea2 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:44 +0200
+Subject: [PATCH 09/59] thames: Test the assembler against TI's toolchain
+
+This adds a test suite that compares the encodings that our assembler
+produces with those produced by TI's assembler, as decoded by their
+disassembler.
+
+Python scripts generate instructions partially matching what our
+assembler covers, assembles them with asm7x, and decodes with dis7x.
+Then we generate C code that calls into our assembler and checks that we
+produce the same encoded bits.
+
+We also generate packets that include a variety of instructions, to test
+multi-packet features such as extended constants and predicates.
+
+The .txt files are committed as the TI tools run only on x86 and not
+everybody will have them installed.
+
+Generated-by: LLM
+---
+ src/thames/isa/tests/compose_packets.py    |  199 ++++
+ src/thames/isa/tests/encodings.txt         | 1174 ++++++++++++++++++++
+ src/thames/isa/tests/encodings_to_c.py     |  203 ++++
+ src/thames/isa/tests/generate_encodings.py |  273 +++++
+ src/thames/isa/tests/meson.build           |   39 +
+ src/thames/isa/tests/refusals.txt          |   25 +
+ src/thames/isa/tests/xfails.txt            |    6 +
+ src/thames/meson.build                     |    3 +
+ 8 files changed, 1922 insertions(+)
+ create mode 100644 src/thames/isa/tests/compose_packets.py
+ create mode 100644 src/thames/isa/tests/encodings.txt
+ create mode 100644 src/thames/isa/tests/encodings_to_c.py
+ create mode 100644 src/thames/isa/tests/generate_encodings.py
+ create mode 100644 src/thames/isa/tests/meson.build
+ create mode 100644 src/thames/isa/tests/refusals.txt
+ create mode 100644 src/thames/isa/tests/xfails.txt
+
+diff --git a/src/thames/isa/tests/compose_packets.py b/src/thames/isa/tests/compose_packets.py
+new file mode 100644
+index 0000000..b1cf2c8
+--- /dev/null
++++ b/src/thames/isa/tests/compose_packets.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++"""Compose multi-instruction packets from the single-instruction cases.
++
++The single-instruction part of encodings.txt covers one operand form per line;
++what it does not reach is the packet header logic -- the CCEXT predicate word
++and the CSTX constant-extension word that appear only when several
++instructions, some predicated, some carrying a wide constant, share one
++execute packet.  This draws from the single-instruction cases with a fixed
++seed, groups instructions that use distinct functional units into packets of
++two to eight, predicates and extends a share of them, and keeps every packet
++TI's asm7x assembles.  It appends them to encodings.txt as its own section;
++generate_encodings.py then fills in the words, and the suite checks the
++driver against them.
++
++Run by hand, like generate_encodings.py:
++
++    compose_packets.py [--tool-dir DIR] [--seed N] [--count N]
++"""
++from __future__ import annotations
++import argparse, os, random, re, subprocess, sys, tempfile
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++SECTION = "# Part three: composed packets"
++
++# The pool draws only lone, non-branch instructions: a branch needs a target
++# and a placed fetch packet, which does not compose.
++def split_top(s, sep):
++    out = []; d = 0; cur = ''
++    for ch in s:
++        if ch in '([':
++            d += 1
++        elif ch in ')]':
++            d -= 1
++        if ch == sep and d == 0:
++            out.append(cur); cur = ''
++        else:
++            cur += ch
++    out.append(cur); return out
++
++def unit_of(asm):
++    m = re.search(r'\.([A-Z])([12])(X?)', asm)
++    return (m.group(1), m.group(2)) if m else None
++
++def macro_arities(asm_dir):
++    """Map each dispatchable macro name to the argument counts its headers
++    define a variant for (from `#define NAME_<n>(`).  A NAME with n arguments
++    can carry a packet-continue argument only if NAME_<n+1> exists, and can be
++    predicated only if NAME_P_<n+1> (last) or NAME_P_<n+2> (non-last) exists."""
++    ar = {}
++    for h in Path(asm_dir).glob("*.h"):
++        for m in re.finditer(r'#define\s+([A-Z][A-Z0-9_]*)_(\d+)\(', h.read_text()):
++            ar.setdefault(m.group(1), set()).add(int(m.group(2)))
++    return ar
++
++def nargs(expr):
++    return len(split_top(expr[expr.index('(')+1:expr.rindex(')')], ','))
++
++def macro(expr):
++    return expr[:expr.index('(')]
++
++def predicate(expr, asm, preg, neg):
++    """Rewrite a lone-instruction expression and assembly into a predicated
++    one: the _P macro takes the predicate as its first argument, the assembly
++    a [An]/[!An] prefix."""
++    head = expr[:expr.index('(')]
++    rest = expr[expr.index('('):]
++    p = f"PRED_NOT(A{preg})" if neg else f"PRED(A{preg})"
++    pexpr = f"{head}_P({p}, {rest[1:]}"
++    pasm = f"[{'!' if neg else ''}A{preg}] {asm}"
++    return pexpr, pasm
++
++def add_pc(expr):
++    return expr[:-1] + ", 1u)"
++
++def assemble_ok(asm7x, work, packet_asm, tag):
++    src = work / f"{tag}.asm"; obj = work / f"{tag}.obj"
++    obj.unlink(missing_ok=True)
++    body = "".join("\t" + s.strip() + "\n" for s in packet_asm.split(";"))
++    src.write_text(f'\t.sect ".text:c"\n\t.global c\nc:\n{body}')
++    subprocess.run([asm7x, "-mv7524", str(src), "-o", str(obj)],
++                   capture_output=True, text=True, timeout=60)
++    return obj.exists()
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--tool-dir")
++    ap.add_argument("--corpus", type=Path, default=HERE / "encodings.txt")
++    ap.add_argument("--seed", type=int, default=20260917)
++    ap.add_argument("--count", type=int, default=150)
++    args = ap.parse_args()
++
++    root = Path(args.tool_dir or os.environ.get(
++        "THAMES_TI_CGT", Path.home() / "ti" / "ti-cgt-c7000_5.0.0.LTS"))
++    asm7x = str(root / "bin" / "asm7x")
++    if not Path(asm7x).exists():
++        sys.exit(f"Not found: {asm7x}\nPass --tool-dir or set THAMES_TI_CGT.")
++
++    # read the single-instruction pool (skip comments, the composed section,
++    # multi-instruction lines and branches)
++    pool = []
++    composed_start = None
++    lines = args.corpus.read_text().splitlines()
++    for i, raw in enumerate(lines):
++        if raw.startswith(SECTION):
++            composed_start = i; break
++        if not raw.strip() or raw.startswith("#"):
++            continue
++        name, words, expr, asm = (f.strip() for f in raw.split("|", 3))
++        if ";" in asm or ":" in asm or "$" in asm:
++            continue                       # multi-instruction, or a branch
++        # asm7x moves a control-flow instruction to the end of the fetch
++        # packet; the driver keeps slot order, so a composed packet with one
++        # anywhere but last would diverge.  Branch placement is a part-one
++        # concern; leave it out of the composed data-path packets.
++        if asm.split()[0] in ("B", "BA", "BNL", "BDEC", "BPOS", "CALL",
++                               "CALLA", "RET", "RETA"):
++            continue
++        u = unit_of(asm)
++        if u is None:
++            continue                       # no addressable unit to deconflict
++        pool.append((u, expr, asm))
++
++    ar = macro_arities(HERE.parent.parent / "asm")
++    def has(name, n): return n in ar.get(name, ())
++    rng = random.Random(args.seed)
++    packets = []
++    seen = set()
++    tries = 0
++
++    # The move and move-constant instructions carry their predicate inline;
++    # when any CCEXT header is present the driver promotes that inline
++    # predicate into the header (board-required, so the header's slot count is
++    # right), where asm7x leaves it inline.  Predicating one in a composed
++    # packet would therefore diverge from the driver on purpose, so leave them
++    # unpredicated; they still appear as plain slots.
++    INLINE_PRED = re.compile(r'^(MV|VMV|MVK|MVKU|MVKH|VMVK)')
++
++    def maybe_predicate(expr, asm, need):
++        """Predicate ~a third of the instructions, but only where the driver
++        defines a predicated variant of the needed arity."""
++        n = nargs(expr)
++        if (not INLINE_PRED.match(macro(expr)) and has(macro(expr) + "_P", n + need)
++                and rng.random() < 0.34):
++            return predicate(expr, asm, rng.randint(0, 5), rng.random() < 0.5)
++        return expr, asm
++
++    with tempfile.TemporaryDirectory() as tmp:
++        work = Path(tmp)
++        while len(packets) < args.count and tries < args.count * 80:
++            tries += 1
++            size = rng.randint(2, 8)
++            used = set()
++            # last slot: any instruction (no packet-continue argument)
++            u, expr, asm = rng.choice(pool)
++            used.add(u)
++            expr, asm = maybe_predicate(expr, asm, 1)
++            picks = [(expr, asm)]                       # built tail-first
++            for _ in range(size * 5):
++                if len(picks) == size:
++                    break
++                u, expr, asm = rng.choice(pool)
++                if u in used or not has(macro(expr), nargs(expr) + 1):
++                    continue                            # needs a pc variant
++                used.add(u)
++                expr, asm = maybe_predicate(expr, asm, 2)
++                picks.append((add_pc(expr), asm))
++            if len(picks) < 2:
++                continue
++            picks = picks[1:][::-1] + [picks[0]]        # non-last..., last
++            key = tuple(sorted(a for _, a in picks))
++            if key in seen:
++                continue
++            asm_join = " ; ".join(
++                (a if k == 0 else "|| " + a) for k, (_, a) in enumerate(picks))
++            if not assemble_ok(asm7x, work, asm_join, f"c{len(packets)}"):
++                continue
++            seen.add(key)
++            expr_join = "(" + ", ".join(e for e, _ in picks) + ")"
++            packets.append((f"composed_{len(packets):03d}", expr_join, asm_join))
++
++    # rewrite the corpus: keep everything up to the composed section, replace it
++    head = lines[:composed_start] if composed_start is not None else lines
++    while head and not head[-1].strip():
++        head.pop()
++    with args.corpus.open("w") as f:
++        f.write("\n".join(head) + "\n\n")
++        f.write(SECTION + "\n")
++        f.write("# Two to eight instructions on distinct functional units, a "
++                "share predicated and\n# constant-extended, drawn with a fixed "
++                "seed and kept where asm7x assembled\n# the packet.\n")
++        for name, expr, asm in packets:
++            f.write(f"{name} | 0 | {expr} | {asm}\n")
++    print(f"composed {len(packets)} packets in {tries} tries")
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/thames/isa/tests/encodings.txt b/src/thames/isa/tests/encodings.txt
+new file mode 100644
+index 0000000..1353b9c
+--- /dev/null
++++ b/src/thames/isa/tests/encodings.txt
+@@ -0,0 +1,1174 @@
++# One execute packet per line, as the expression that assembles it with
++# this driver's macros, the assembly TI's tools take, and the words that
++# assembly encodes to.  generate_encodings.py fills in the words.
++#
++# <case> | <words> | <expression> | <assembly>
++#
++# A packet of several instructions is one line too: the expression column
++# parenthesises them and separates them with a comma, every one but the last
++# spelling its packet-continue bit as 1, and the assembly column separates
++# them with a semicolon and marks the second and later ones '||' as TI's
++# tools spell a parallel instruction.  Only the first three columns are split
++# on '|', so the marks reach the assembler intact.
++#
++# Part one: one case per (mnemonic, unit, operand register file) form, one
++# instruction each.
++addab_d1_a_a_a | 0010103c | ADDAB(D1, A0, A1, A0) | ADDAB .D1 A0,A1,A0
++addab_d1_a_a_d | 40e1103c | ADDAB(D1, A4, A14, D0) | ADDAB .D1 A4,A14,D0
++addab_d1_a_sa_al | c3a0103c | ADDAB(D1, A0, SA2PP, AL0) | ADDAB .D1 A0,SA2++,AL0
++addab_d1_a_sa_d | 4380103c | ADDAB(D1, A0, SA0PP, D0) | ADDAB .D1 A0,SA0++,D0
++addab_d1_d_sa_al | c3a8103c | ADDAB(D1, D0, SA2PP, AL0) | ADDAB .D1 D0,SA2++,AL0
++addab_d2_a_a_a | 0010107c | ADDAB(D2, A0, A1, A0) | ADDAB .D2 A0,A1,A0
++addab_d2_a_d_a | 0201907c | ADDAB(D2, A6, D0, A0) | ADDAB .D2 A6,D0,A0
++addab_d2_a_sa_d | 4380107c | ADDAB(D2, A0, SA0PP, D0) | ADDAB .D2 A0,SA0++,D0
++addab_d2_d_sa_al | c3a8107c | ADDAB(D2, D0, SA2PP, AL0) | ADDAB .D2 D0,SA2++,AL0
++addah_d1_a_a_a | 140050bc | ADDAH(D1, A1, A0, A5) | ADDAH .D1 A1,A0,A5
++addaw_d1_d_a_d | 4408113c | ADDAW(D1, D0, A0, D1) | ADDAW .D1 D0,A0,D1
++addd_d1_a_d_a | 0ac088bc | ADDD(D1, A2, D12, A2) | ADDD .D1 A2,D12,A2
++addd_d1_a_imm_a | 01f009bc | ADDD_I(D1, A0, (-1), A0) | ADDD .D1 A0,-1,A0
++addd_d1_d_d_al | c21808bc | ADDD(D1, D0, D1, AL0) | ADDD .D1 D0,D1,AL0
++addd_d1_d_d_d | 42e888bc | ADDD(D1, D2, D14, D0) | ADDD .D1 D2,D14,D0
++addd_d1_d_imm_a | 01f809bc | ADDD_I(D1, D0, (-1), A0) | ADDD .D1 D0,-1,A0
++addd_d1_d_imm_d | 0000013f 420809bc | ADDD_I(D1, D0, 0x120u, D0) | ADDD .D1 D0,0x120,D0
++addd_d2_a_imm_a | fffffff7 02b009fc | ADDD_I(D2, A0, (-21), A0) | ADDD .D2 A0,-0x15,A0
++addd_d2_d_imm_a | 000b09fc | ADDD_I(D2, D12, 0x0u, A0) | ADDD .D2 D12,0,A0
++addd_d2_d_imm_d | 481889fc | ADDD_I(D2, D2, 0x1u, D2) | ADDD .D2 D2,0x1,D2
++addd_l1_a_a_a | 140041c0 | ADDD(L1, A1, A0, A5) | ADDD .L1 A1,A0,A5
++addd_l1_a_imm_a | 001003c0 | ADDD_I(L1, A0, 0x1u, A0) | ADDD .L1 A0,0x1,A0
++addd_l1_a_imm_d | 000000f7 42c003c0 | ADDD_I(L1, A0, 0xecu, D0) | ADDD .L1 A0,0xec,D0
++addd_l1_al_a_a | 000801c0 | ADDD(L1, AL0, A0, A0) | ADDD .L1 AL0,A0,A0
++addd_l1x_b_imm_d | 448783c0 | ADDD_I(L1X, B14, 0x8u, D1) | ADDD .L1X B14,0x8,D1
++addd_l2_b_b_b | 140041c2 | ADDD(L2, B1, B0, B5) | ADDD .L2 B1,B0,B5
++addd_l2_b_imm_bm | 0000003f 820003c2 | ADDD_I(L2, B0, 0x20u, BM0) | ADDD .L2 B0,0x20,BM0
++addd_l2_bl_imm_bl | c1b803c2 | ADDD_I(L2, BL0, (-5), BL0) | ADDD .L2 BL0,-5,BL0
++addd_l2x_a_bl_b | 020401c2 | ADDD(L2X, A0, BL0, B0) | ADDD .L2X A0,BL0,B0
++addd_l2x_a_bl_bm | 820401c2 | ADDD(L2X, A0, BL0, BM0) | ADDD .L2X A0,BL0,BM0
++addd_l2x_a_imm_bm | 800403c2 | ADDD_I(L2X, A0, 0, BM0) | ADDD .L2X A0,0,BM0
++addd_m1_a_a_a | 140041c8 | ADDD(M1, A1, A0, A5) | ADDD .M1 A1,A0,A5
++addd_m1_a_imm_a | ffffffff 029003c8 | ADDD_I(M1, A0, (-23), A0) | ADDD .M1 A0,-0x17,A0
++addd_m1_am_a_a | 000801c8 | ADDD(M1, AM0, A0, A0) | ADDD .M1 AM0,A0,A0
++addd_m1_am_imm_a | ffffffff 029803c8 | ADDD_I(M1, AM0, (-23), A0) | ADDD .M1 AM0,-0x17,A0
++addd_m1x_b_a_a | 040401c8 | ADDD(M1X, B0, A0, A1) | ADDD .M1X B0,A0,A1
++addd_m1x_b_a_d | 44b401c8 | ADDD(M1X, B0, A11, D1) | ADDD .M1X B0,A11,D1
++addd_m2_b_b_b | 140041ca | ADDD(M2, B1, B0, B5) | ADDD .M2 B1,B0,B5
++addd_s1_a_a_a | 140041c4 | ADDD(S1, A1, A0, A5) | ADDD .S1 A1,A0,A5
++addd_s1_al_a_a | 0020001d 041801c4 | ADDD_P(PRED(A0), S1, AL0, A1, A1) | [A0] ADDD .S1 AL0,A1,A1
++addd_s1_al_imm_a | 01d803c4 | ADDD_I(S1, AL0, (-3), A0) | ADDD .S1 AL0,-3,A0
++addd_s2_b_b_b | 140041c6 | ADDD(S2, B1, B0, B5) | ADDD .S2 B1,B0,B5
++addkpc_d1_imm_d | 0003319f 4603f03c | ADDKPC(D1, 0x33180u, D1) | ADDKPC .D1 0x33180,D1
++addkpc_d2_imm_a | 00000017 0203f07c | ADDKPC(D2, 0x0u, A0) | ADDKPC .D2 0,A0
++addw_c2_b_imm_bm | 9c12828e | ADDW_I(C2, B10, 0x1u, BM7) | ADDW .C2 B10,0x1,BM7
++addw_d1_a_a_d | 40b0483c | ADDW(D1, A1, A11, D0) | ADDW .D1 A1,A11,D0
++addw_d1_a_imm_a | 01f0093c | ADDW_I(D1, A0, (-1), A0) | ADDW .D1 A0,-1,A0
++addw_d1_a_imm_al | c010093c | ADDW_I(D1, A0, 0x1u, AL0) | ADDW .D1 A0,0x1,AL0
++addw_d1_a_imm_am | 81f0093c | ADDW_I(D1, A0, (-1), AM0) | ADDW .D1 A0,-1,AM0
++addw_d1_d_a_a | 0008083c | ADDW(D1, D0, A0, A0) | ADDW .D1 D0,A0,A0
++addw_d1_d_imm_a | 0158093c | ADDW_I(D1, D0, (-11), A0) | ADDW .D1 D0,-11,A0
++addw_d1_d_imm_al | c1d8093c | ADDW_I(D1, D0, (-3), AL0) | ADDW .D1 D0,-3,AL0
++addw_d1_d_imm_am | 81f8093c | ADDW_I(D1, D0, (-1), AM0) | ADDW .D1 D0,-1,AM0
++addw_d2_a_a_d | 44f2487c | ADDW(D2, A9, A15, D1) | ADDW .D2 A9,A15,D1
++addw_d2_a_imm_a | 0000021d 01f0097c | ADDW_I_P(PRED(A0), D2, A0, (-1), A0) | [A0] ADDW .D2 A0,-1,A0
++addw_l1_a_a_a | 14004180 | ADDW(L1, A1, A0, A5) | ADDW .L1 A1,A0,A5
++addw_l1_a_imm_a | 2000001d 01f00380 | ADDW_I_P(PRED(A0), L1, A0, (-1), A0) | [A0] ADDW .L1 A0,-1,A0
++addw_l1_al_imm_al | c0180380 | ADDW_I(L1, AL0, 0x1u, AL0) | ADDW .L1 AL0,0x1,AL0
++addw_l1x_b_imm_a | 01740380 | ADDW_I(L1X, B0, (-9), A0) | ADDW .L1X B0,-9,A0
++addw_l1x_b_imm_am | 85f58380 | ADDW_I(L1X, B6, (-1), AM1) | ADDW .L1X B6,-1,AM1
++addw_l1x_b_imm_d | 41b40380 | ADDW_I(L1X, B0, (-5), D0) | ADDW .L1X B0,-5,D0
++addw_l2_b_b_b | 04100182 | ADDW(L2, B0, B1, B1) | ADDW .L2 B0,B1,B1
++addw_l2_b_bl_b | 06000182 | ADDW(L2, B0, BL0, B1) | ADDW .L2 B0,BL0,B1
++addw_l2_b_bl_bl | c2000182 | ADDW(L2, B0, BL0, BL0) | ADDW .L2 B0,BL0,BL0
++addw_l2_b_imm_b | 05f00382 | ADDW_I(L2, B0, (-1), B1) | ADDW .L2 B0,-1,B1
++addw_l2_b_imm_bl | c1f08382 | ADDW_I(L2, B2, (-1), BL0) | ADDW .L2 B2,-1,BL0
++addw_l2_b_imm_bm | 81f00382 | ADDW_I(L2, B0, (-1), BM0) | ADDW .L2 B0,-1,BM0
++addw_l2_bl_bl_b | 02180182 | ADDW(L2, BL0, BL1, B0) | ADDW .L2 BL0,BL1,B0
++addw_l2_bl_bl_bl | c6180182 | ADDW(L2, BL0, BL1, BL1) | ADDW .L2 BL0,BL1,BL1
++addw_l2_bl_bl_bm | 82180182 | ADDW(L2, BL0, BL1, BM0) | ADDW .L2 BL0,BL1,BM0
++addw_l2_bl_imm_b | 01980382 | ADDW_I(L2, BL0, (-7), B0) | ADDW .L2 BL0,-7,B0
++addw_l2_bl_imm_bl | c0180382 | ADDW_I(L2, BL0, 0x1u, BL0) | ADDW .L2 BL0,0x1,BL0
++addw_l2x_a_bl_b | 2e050182 | ADDW(L2X, A4, BL0, B11) | ADDW .L2X A4,BL0,B11
++addw_m1_a_a_a | 14004188 | ADDW(M1, A1, A0, A5) | ADDW .M1 A1,A0,A5
++addw_m1_a_imm_a | 2000005d 01f00388 | ADDW_I_P(PRED(A0), M1, A0, (-1), A0) | [A0] ADDW .M1 A0,-1,A0
++addw_m1x_b_a_a | 2000005d 08140188 | ADDW_P(PRED(A0), M1X, B0, A1, A2) | [A0] ADDW .M1X B0,A1,A2
++addw_m1x_b_am_a | 02040188 | ADDW(M1X, B0, AM0, A0) | ADDW .M1X B0,AM0,A0
++addw_m1x_b_am_d | 42040188 | ADDW(M1X, B0, AM0, D0) | ADDW .M1X B0,AM0,D0
++addw_m2_b_b_b | 1400418a | ADDW(M2, B1, B0, B5) | ADDW .M2 B1,B0,B5
++addw_m2x_a_bm_bm | 8616818a | ADDW(M2X, A10, BM1, BM1) | ADDW .M2X A10,BM1,BM1
++addw_s1_a_a_a | 14004184 | ADDW(S1, A1, A0, A5) | ADDW .S1 A1,A0,A5
++addw_s1_a_imm_a | 0020001d 01f00384 | ADDW_I_P(PRED(A0), S1, A0, (-1), A0) | [A0] ADDW .S1 A0,-1,A0
++addw_s1x_b_imm_a | 01f40384 | ADDW_I(S1X, B0, (-1), A0) | ADDW .S1X B0,-1,A0
++addw_s1x_b_imm_am | 80478384 | ADDW_I(S1X, B14, 0x4u, AM0) | ADDW .S1X B14,0x4,AM0
++addw_s2_b_b_b | 14004186 | ADDW(S2, B1, B0, B5) | ADDW .S2 B1,B0,B5
++addw_s2_b_imm_b | 01b00386 | ADDW_I(S2, B0, (-5), B0) | ADDW .S2 B0,-5,B0
++addw_s2_bl_bl_bl | c6180186 | ADDW(S2, BL0, BL1, BL1) | ADDW .S2 BL0,BL1,BL1
++addw_s2_bl_imm_b | 00180386 | ADDW_I(S2, BL0, 0x1u, B0) | ADDW .S2 BL0,0x1,B0
++addw_s2x_a_bl_bl | c6148186 | ADDW(S2X, A2, BL1, BL1) | ADDW .S2X A2,BL1,BL1
++andd_l1_a_imm_a | 140025e0 | ANDD(L1, A0, 0x0u, A5) | ANDD .L1 A0,0,A5
++andd_l2_b_imm_b | 140025e2 | ANDD(L2, B0, 0x0u, B5) | ANDD .L2 B0,0,B5
++andd_l2_b_imm_bm | 000000ff 83f025e2 | ANDD(L2, B0, 0xffu, BM0) | ANDD .L2 B0,0xff,BM0
++andd_l2_bl_imm_bl | 00ffffff c7f825e2 | ANDD(L2, BL0, 0xffffffu, BL1) | ANDD .L2 BL0,0xffffff,BL1
++andd_s1_a_imm_a | 140025e4 | ANDD(S1, A0, 0x0u, A5) | ANDD .S1 A0,0,A5
++andd_s2_b_imm_b | 140025e6 | ANDD(S2, B0, 0x0u, B5) | ANDD .S2 B0,0,B5
++andd_s2_bl_imm_bl | 00fffff7 c3f825e6 | ANDD(S2, BL0, 0xffffffu, BL0) | ANDD .S2 BL0,0xffffff,BL0
++andw_c2x_a_imm_bl | cc3452ce | ANDW_I(C2X, A1, 0x3u, BL3) | ANDW .C2X A1,0x3,BL3
++andw_d1_a_d_al | c200023c | ANDW(D1, A0, D0, AL0) | ANDW .D1 A0,D0,AL0
++andw_d1_a_d_am | 8201023c | ANDW(D1, A4, D0, AM0) | ANDW .D1 A4,D0,AM0
++andw_d1_d_d_a | 0218023c | ANDW(D1, D0, D1, A0) | ANDW .D1 D0,D1,A0
++andw_d2_d_d_d | 4218c27c | ANDW(D2, D3, D1, D0) | ANDW .D2 D3,D1,D0
++andw_l1_a_imm_al | c03004c0 | ANDW_I(L1, A0, 0x3u, AL0) | ANDW .L1 A0,0x3,AL0
++andw_l1_a_imm_d | 41f044c0 | ANDW_I(L1, A1, (-1), D0) | ANDW .L1 A1,-1,D0
++andw_l1_al_imm_a | 003804c0 | ANDW_I(L1, AL0, 0x3u, A0) | ANDW .L1 AL0,0x3,A0
++andw_l1_al_imm_al | c03804c0 | ANDW_I(L1, AL0, (3), AL0) | ANDW .L1 AL0,0x3,AL0
++andw_l1x_b_imm_al | f8f744c0 | ANDW_I(L1X, B13, 0xfu, AL14) | ANDW .L1X B13,0xf,AL14
++andw_l2_b_imm_bl | 000000ff c3f004c2 | ANDW_I(L2, B0, 0xffu, BL0) | ANDW .L2 B0,0xff,BL0
++andw_l2_bl_bl_b | 060847c2 | ANDW(L2, BL1, BL0, B1) | ANDW .L2 BL1,BL0,B1
++andw_l2_bl_imm_b | 0000ffff 03f804c2 | ANDW_I(L2, BL0, 0xffffu, B0) | ANDW .L2 BL0,0xffff,B0
++andw_l2_bl_imm_bl | c01804c2 | ANDW_I(L2, BL0, 0x1u, BL0) | ANDW .L2 BL0,0x1,BL0
++andw_l2_bl_imm_bm | ffffffdf 82f804c2 | ANDW_I(L2, BL0, (-49), BM0) | ANDW .L2 BL0,-0x31,BM0
++andw_l2x_a_bl_b | 020407c2 | ANDW(L2X, A0, BL0, B0) | ANDW .L2X A0,BL0,B0
++andw_m1_a_a_a | 140047c8 | ANDW(M1, A1, A0, A5) | ANDW .M1 A1,A0,A5
++andw_m1_am_imm_a | 3000005d 05e805c8 | ANDW_I_P(PRED_NOT(A0), M1, AM0, (-2), A1) | [!A0] ANDW .M1 AM0,-2,A1
++andw_m1_am_imm_am | 81f805c8 | ANDW_I(M1, AM0, (-1), AM0) | ANDW .M1 AM0,-1,AM0
++andw_m1x_b_a_al | c00407c8 | ANDW(M1X, B0, A0, AL0) | ANDW .M1X B0,A0,AL0
++andw_m1x_b_am_al | c20407c8 | ANDW(M1X, B0, AM0, AL0) | ANDW .M1X B0,AM0,AL0
++andw_m2_b_b_b | 140047ca | ANDW(M2, B1, B0, B5) | ANDW .M2 B1,B0,B5
++andw_m2_bm_imm_b | 007805ca | ANDW_I(M2, BM0, 0x7u, B0) | ANDW .M2 BM0,0x7,B0
++andw_m2_bm_imm_bl | ffffff37 c3f805ca | ANDW_I(M2, BM0, (-193), BL0) | ANDW .M2 BM0,-0xc1,BL0
++andw_m2x_a_bm_bl | d60487ca | ANDW(M2X, A2, BM0, BL5) | ANDW .M2X A2,BM0,BL5
++andw_s1_a_a_a | 140047c4 | ANDW(S1, A1, A0, A5) | ANDW .S1 A1,A0,A5
++andw_s1x_b_imm_a | 05f744c4 | ANDW_I(S1X, B13, (-1), A1) | ANDW .S1X B13,-1,A1
++andw_s2_b_b_b | 140047c6 | ANDW(S2, B1, B0, B5) | ANDW .S2 B1,B0,B5
++andw_s2_bl_imm_b | 0000fff7 03f804c6 | ANDW_I(S2, BL0, 0xffffu, B0) | ANDW .S2 BL0,0xffff,B0
++andw_s2_bl_imm_bl | ffffff97 c60804c6 | ANDW_I(S2, BL0, (-128), BL1) | ANDW .S2 BL0,-0x80,BL1
++andw_s2x_a_bl_b | 124407c6 | ANDW(S2X, A0, BL4, B4) | ANDW .S2X A0,BL4,B4
++b_b1_lbl | 0000509e | B(B1, 0x140) | B .B1 branch_target ; .space 0x13c ; branch_target:
++ba_s1_al | 00480004 | BA(S1, AL0) | BA .S1 AL0
++bnl_b1_lbl | 0000093e | BNL(B1, 9u) | BNL .B1 branch_target ; .space 0x20 ; branch_target:
++call_b1_lbl | 00b770be | CALL(B1, 0x2ddc0) | CALL .B1 branch_target ; .space 0x2ddbc ; branch_target:
++calla_s1_a | 00400044 | CALLA(S1, A0) | CALLA .S1 A0
++calla_s1_al | 00480044 | CALLA(S1, AL0) | CALLA .S1 AL0
++cmpeqd_l1_a_a_a | 00d27840 | CMPEQD(L1, A9, A13, A0) | CMPEQD .L1 A9,A13,A0
++cmpeqd_l1_a_al_a | 06003840 | CMPEQD(L1, A0, AL0, A1) | CMPEQD .L1 A0,AL0,A1
++cmpeqd_l1_a_imm_d | 400038c0 | CMPEQD_I(L1, A0, (0), D0) | CMPEQD .L1 A0,0,D0
++cmpeqd_l1_al_a_a | 04083840 | CMPEQD(L1, AL0, A0, A1) | CMPEQD .L1 AL0,A0,A1
++cmpeqd_l1_al_al_a | 02183840 | CMPEQD(L1, AL0, AL1, A0) | CMPEQD .L1 AL0,AL1,A0
++cmpeqd_l1x_b_imm_a | 01f438c0 | CMPEQD_I(L1X, B0, (-1), A0) | CMPEQD .L1X B0,-1,A0
++cmpeqd_l2_b_b_b | 14007842 | CMPEQD(L2, B1, B0, B5) | CMPEQD .L2 B1,B0,B5
++cmpeqd_l2x_a_imm_bl | c405f8c2 | CMPEQD_I(L2X, A7, 0x0u, BL1) | CMPEQD .L2X A7,0,BL1
++cmpeqd_s1_a_a_a | 14007844 | CMPEQD(S1, A1, A0, A5) | CMPEQD .S1 A1,A0,A5
++cmpeqd_s1_al_a_a | 04083844 | CMPEQD(S1, AL0, A0, A1) | CMPEQD .S1 AL0,A0,A1
++cmpeqd_s1_al_al_a | 02183844 | CMPEQD(S1, AL0, AL1, A0) | CMPEQD .S1 AL0,AL1,A0
++cmpeqd_s1x_b_imm_a | 01f438c4 | CMPEQD_I(S1X, B0, (-1), A0) | CMPEQD .S1X B0,-1,A0
++cmpeqd_s2_b_b_b | 14007846 | CMPEQD(S2, B1, B0, B5) | CMPEQD .S2 B1,B0,B5
++cmpeqd_s2_bl_imm_b | 000838c6 | CMPEQD_I(S2, BL0, (0), B0) | CMPEQD .S2 BL0,0,B0
++cmpeqw_l1_a_imm_a | 14107880 | CMPEQW_I(L1, A1, 0x1u, A5) | CMPEQW .L1 A1,0x1,A5
++cmpeqw_l1_al_imm_a | 00083880 | CMPEQW_I(L1, AL0, 0x0u, A0) | CMPEQW .L1 AL0,0,A0
++cmpeqw_l1_al_imm_d | 40183880 | CMPEQW_I(L1, AL0, 0x1u, D0) | CMPEQW .L1 AL0,0x1,D0
++cmpeqw_l1x_b_imm_a | 00043880 | CMPEQW_I(L1X, B0, 0x0u, A0) | CMPEQW .L1X B0,0,A0
++cmpeqw_l1x_b_imm_am | 80043880 | CMPEQW_I(L1X, B0, 0x0u, AM0) | CMPEQW .L1X B0,0,AM0
++cmpeqw_l1x_b_imm_d | 40043880 | CMPEQW_I(L1X, B0, 0x0u, D0) | CMPEQW .L1X B0,0,D0
++cmpeqw_l2_b_imm_b | 04103882 | CMPEQW_I(L2, B0, 0x1u, B1) | CMPEQW .L2 B0,0x1,B1
++cmpeqw_l2_b_imm_bl | c0003882 | CMPEQW_I(L2, B0, 0x0u, BL0) | CMPEQW .L2 B0,0,BL0
++cmpeqw_l2_bl_imm_bl | cc183882 | CMPEQW_I(L2, BL0, 0x1u, BL3) | CMPEQW .L2 BL0,0x1,BL3
++cmpeqw_l2_bl_imm_bm | 80083882 | CMPEQW_I(L2, BL0, 0x0u, BM0) | CMPEQW .L2 BL0,0,BM0
++cmpeqw_l2x_a_imm_b | 00143882 | CMPEQW_I(L2X, A0, 0x1u, B0) | CMPEQW .L2X A0,0x1,B0
++cmpeqw_l2x_a_imm_bl | c0067882 | CMPEQW_I(L2X, A9, 0x0u, BL0) | CMPEQW .L2X A9,0,BL0
++cmpeqw_s1_a_a_a | 14007804 | CMPEQW(S1, A1, A0, A5) | CMPEQW .S1 A1,A0,A5
++cmpeqw_s1_a_imm_a | 04003884 | CMPEQW_I(S1, A0, 0x0u, A1) | CMPEQW .S1 A0,0,A1
++cmpeqw_s1_a_imm_am | 80003884 | CMPEQW_I(S1, A0, 0x0u, AM0) | CMPEQW .S1 A0,0,AM0
++cmpeqw_s1_al_imm_a | 00083884 | CMPEQW_I(S1, AL0, 0x0u, A0) | CMPEQW .S1 AL0,0,A0
++cmpeqw_s1_al_imm_d | 40183884 | CMPEQW_I(S1, AL0, 0x1u, D0) | CMPEQW .S1 AL0,0x1,D0
++cmpeqw_s1x_b_imm_a | 04047884 | CMPEQW_I(S1X, B1, 0x0u, A1) | CMPEQW .S1X B1,0,A1
++cmpeqw_s2_b_b_b | 14007806 | CMPEQW(S2, B1, B0, B5) | CMPEQW .S2 B1,B0,B5
++cmpeqw_s2_b_imm_bm | 80103886 | CMPEQW_I(S2, B0, 0x1u, BM0) | CMPEQW .S2 B0,0x1,BM0
++cmpeqw_s2_bl_imm_bl | c4183886 | CMPEQW_I(S2, BL0, 0x1u, BL1) | CMPEQW .S2 BL0,0x1,BL1
++cmpeqw_s2x_a_imm_bl | c0047886 | CMPEQW_I(S2X, A1, 0x0u, BL0) | CMPEQW .S2X A1,0,BL0
++cmpged_l1_a_imm_a | 00012ec0 | CMPGED_I(L1, A4, 0x0u, A0) | CMPGED .L1 A4,0,A0
++cmpged_l2_b_b_b | 14006e42 | CMPGED(L2, B1, B0, B5) | CMPGED .L2 B1,B0,B5
++cmpged_s1_a_al_a | 02f12f44 | CMPGED(S1, A4, AL15, A0) | CMPGED .S1 A4,AL15,A0
++cmpged_s2_b_b_b | 14006f46 | CMPGED(S2, B1, B0, B5) | CMPGED .S2 B1,B0,B5
++cmpgeud_l1_a_a_a | 0010af40 | CMPGEUD(L1, A2, A1, A0) | CMPGEUD .L1 A2,A1,A0
++cmpgeud_l1_al_a_a | 04082f40 | CMPGEUD(L1, AL0, A0, A1) | CMPGEUD .L1 AL0,A0,A1
++cmpgeud_l1_al_al_a | 02182f40 | CMPGEUD(L1, AL0, AL1, A0) | CMPGEUD .L1 AL0,AL1,A0
++cmpgeud_l1_al_al_al | c2182f40 | CMPGEUD(L1, AL0, AL1, AL0) | CMPGEUD .L1 AL0,AL1,AL0
++cmpgeud_l2_b_b_b | 14006f42 | CMPGEUD(L2, B1, B0, B5) | CMPGEUD .L2 B1,B0,B5
++cmpgeud_s1_a_a_a | 14006d44 | CMPGEUD(S1, A1, A0, A5) | CMPGEUD .S1 A1,A0,A5
++cmpgeud_s2_b_b_b | 14006d46 | CMPGEUD(S2, B1, B0, B5) | CMPGEUD .S2 B1,B0,B5
++cmpgeuw_l1_a_a_a | 00b06f00 | CMPGEUW(L1, A1, A11, A0) | CMPGEUW .L1 A1,A11,A0
++cmpgeuw_l1x_b_imm_a | 00842f80 | CMPGEUW_I(L1X, B0, 0x8u, A0) | CMPGEUW .L1X B0,0x8,A0
++cmpgeuw_l2_b_b_b | 14006f02 | CMPGEUW(L2, B1, B0, B5) | CMPGEUW .L2 B1,B0,B5
++cmpgeuw_l2x_a_b_b | 08146f02 | CMPGEUW(L2X, A1, B1, B2) | CMPGEUW .L2X A1,B1,B2
++cmpgeuw_s1_a_a_a | 14006d04 | CMPGEUW(S1, A1, A0, A5) | CMPGEUW .S1 A1,A0,A5
++cmpgeuw_s2_b_b_b | 14006d06 | CMPGEUW(S2, B1, B0, B5) | CMPGEUW .S2 B1,B0,B5
++cmpgew_l1_a_a_a | 00f06e00 | CMPGEW(L1, A1, A15, A0) | CMPGEW .L1 A1,A15,A0
++cmpgew_l1_a_imm_a | 00000037 06002e80 | CMPGEW_I(L1, A0, 0x20u, A1) | CMPGEW .L1 A0,0x20,A1
++cmpgew_l1_al_imm_a | 00282e80 | CMPGEW_I(L1, AL0, 0x2u, A0) | CMPGEW .L1 AL0,0x2,A0
++cmpgew_l1x_b_al_a | 02046e00 | CMPGEW(L1X, B1, AL0, A0) | CMPGEW .L1X B1,AL0,A0
++cmpgew_l1x_b_imm_a | 00000037 02042e80 | CMPGEW_I(L1X, B0, 0x20u, A0) | CMPGEW .L1X B0,0x20,A0
++cmpgew_l2_bl_bl_b | 0238ae02 | CMPGEW(L2, BL2, BL3, B0) | CMPGEW .L2 BL2,BL3,B0
++cmpgew_l2x_a_b_b | 08062e02 | CMPGEW(L2X, A8, B0, B2) | CMPGEW .L2X A8,B0,B2
++cmpgew_s1_a_a_a | 14006f04 | CMPGEW(S1, A1, A0, A5) | CMPGEW .S1 A1,A0,A5
++cmpgew_s1_al_imm_a | 00082f84 | CMPGEW_I(S1, AL0, 0x0u, A0) | CMPGEW .S1 AL0,0,A0
++cmpgew_s1x_b_imm_a | 00046f84 | CMPGEW_I(S1X, B1, 0x0u, A0) | CMPGEW .S1X B1,0,A0
++cmpgew_s2_b_b_b | 14006f06 | CMPGEW(S2, B1, B0, B5) | CMPGEW .S2 B1,B0,B5
++cmpgtd_l1_a_al_a | 02007940 | CMPGTD(L1, A1, AL0, A0) | CMPGTD .L1 A1,AL0,A0
++cmpgtd_l1x_b_a_a | 04377940 | CMPGTD(L1X, B13, A3, A1) | CMPGTD .L1X B13,A3,A1
++cmpgtd_l1x_b_al_a | 02043940 | CMPGTD(L1X, B0, AL0, A0) | CMPGTD .L1X B0,AL0,A0
++cmpgtd_l2_b_b_b | 14007942 | CMPGTD(L2, B1, B0, B5) | CMPGTD .L2 B1,B0,B5
++cmpgtd_l2_bl_imm_bl | 0000005f c60879c2 | CMPGTD_I(L2, BL1, 0x40, BL1) | CMPGTD .L2 BL1,0x40,BL1
++cmpgtd_s1_a_a_a | 14007944 | CMPGTD(S1, A1, A0, A5) | CMPGTD .S1 A1,A0,A5
++cmpgtd_s1x_b_a_a | 04143944 | CMPGTD(S1X, B0, A1, A1) | CMPGTD .S1X B0,A1,A1
++cmpgtd_s2_b_b_b | 14007946 | CMPGTD(S2, B1, B0, B5) | CMPGTD .S2 B1,B0,B5
++cmpgtud_l1_a_a_a | 14007b40 | CMPGTUD(L1, A1, A0, A5) | CMPGTUD .L1 A1,A0,A5
++cmpgtud_l1x_b_a_a | 14243b40 | CMPGTUD(L1X, B0, A2, A5) | CMPGTUD .L1X B0,A2,A5
++cmpgtud_l2_b_b_b | 14007b42 | CMPGTUD(L2, B1, B0, B5) | CMPGTUD .L2 B1,B0,B5
++cmpgtud_s1_a_a_d | 40103b44 | CMPGTUD(S1, A0, A1, D0) | CMPGTUD .S1 A0,A1,D0
++cmpgtud_s1_al_al_a | 0208fb44 | CMPGTUD(S1, AL3, AL0, A0) | CMPGTUD .S1 AL3,AL0,A0
++cmpgtud_s1x_b_a_a | 04243b44 | CMPGTUD(S1X, B0, A2, A1) | CMPGTUD .S1X B0,A2,A1
++cmpgtud_s2_b_b_b | 14007b46 | CMPGTUD(S2, B1, B0, B5) | CMPGTUD .S2 B1,B0,B5
++cmpgtuw_l1_a_a_a | 0012fb00 | CMPGTUW(L1, A11, A1, A0) | CMPGTUW .L1 A11,A1,A0
++cmpgtuw_l1_a_imm_a | 00000817 0202fb80 | CMPGTUW_I(L1, A11, 0x800u, A0) | CMPGTUW .L1 A11,0x800,A0
++cmpgtuw_l1x_b_a_a | 00143b00 | CMPGTUW(L1X, B0, A1, A0) | CMPGTUW .L1X B0,A1,A0
++cmpgtuw_l2_b_b_b | 14007b02 | CMPGTUW(L2, B1, B0, B5) | CMPGTUW .L2 B1,B0,B5
++cmpgtuw_l2x_a_b_b | 0405bb02 | CMPGTUW(L2X, A6, B0, B1) | CMPGTUW .L2X A6,B0,B1
++cmpgtuw_s1_a_a_a | 14007b04 | CMPGTUW(S1, A1, A0, A5) | CMPGTUW .S1 A1,A0,A5
++cmpgtuw_s2_b_b_b | 14007b06 | CMPGTUW(S2, B1, B0, B5) | CMPGTUW .S2 B1,B0,B5
++cmpgtw_l1_a_a_a | 0013f900 | CMPGTW(L1, A15, A1, A0) | CMPGTW .L1 A15,A1,A0
++cmpgtw_l1_a_imm_a | 04003980 | CMPGTW_I(L1, A0, 0x0u, A1) | CMPGTW .L1 A0,0,A1
++cmpgtw_l1_al_al_a | 02087900 | CMPGTW(L1, AL1, AL0, A0) | CMPGTW .L1 AL1,AL0,A0
++cmpgtw_l1x_b_imm_a | 00043980 | CMPGTW_I(L1X, B0, 0x0u, A0) | CMPGTW .L1X B0,0,A0
++cmpgtw_l2_b_bl_b | 06003902 | CMPGTW(L2, B0, BL0, B1) | CMPGTW .L2 B0,BL0,B1
++cmpgtw_l2_b_imm_b | 04003982 | CMPGTW_I(L2, B0, 0x0u, B1) | CMPGTW .L2 B0,0,B1
++cmpgtw_l2_bl_bl_b | 06287902 | CMPGTW(L2, BL1, BL2, B1) | CMPGTW .L2 BL1,BL2,B1
++cmpgtw_l2x_a_b_bl | c025b902 | CMPGTW(L2X, A6, B2, BL0) | CMPGTW .L2X A6,B2,BL0
++cmpgtw_s1_a_a_a | 14007904 | CMPGTW(S1, A1, A0, A5) | CMPGTW .S1 A1,A0,A5
++cmpgtw_s1_a_imm_a | 04003984 | CMPGTW_I(S1, A0, 0x0u, A1) | CMPGTW .S1 A0,0,A1
++cmpgtw_s1x_b_imm_a | 0007b984 | CMPGTW_I(S1X, B14, 0x0u, A0) | CMPGTW .S1X B14,0,A0
++cmpgtw_s2_b_b_b | 14007906 | CMPGTW(S2, B1, B0, B5) | CMPGTW .S2 B1,B0,B5
++cmpgtw_s2_b_bl_b | 06003906 | CMPGTW(S2, B0, BL0, B1) | CMPGTW .S2 B0,BL0,B1
++cmpgtw_s2x_a_bl_bl | c607f906 | CMPGTW(S2X, A15, BL0, BL1) | CMPGTW .S2X A15,BL0,BL1
++divuw_l1_a_a_a | 14006bc0 | DIVUW(L1, A1, A0, A5) | DIVUW .L1 A1,A0,A5
++divuw_l1x_b_al_d | 5af4abc0 | DIVUW(L1X, B2, AL15, D6) | DIVUW .L1X B2,AL15,D6
++divw_l1_al_a_a | 04082b40 | DIVW(L1, AL0, A0, A1) | DIVW .L1 AL0,A0,A1
++divw_l1_al_al_d | 42382b40 | DIVW(L1, AL0, AL3, D0) | DIVW .L1 AL0,AL3,D0
++divw_l1x_b_al_d | 46342b40 | DIVW(L1X, B0, AL3, D1) | DIVW .L1X B0,AL3,D1
++ext_l1_a_imm_imm_a | 000007d7 1e001d80 | EXT(L1, A0, 0x0u, 0x1fu, A7) | EXT .L1 A0,0,0x1f,A7
++ext_l1_al_imm_imm_a | 00000837 02081d80 | EXT(L1, AL0, 0x20u, 0x20u, A0) | EXT .L1 AL0,0x20,0x20,A0
++ext_l1_al_imm_imm_al | 00000e37 c7881d80 | EXT(L1, AL0, 0x38u, 0x38u, AL1) | EXT .L1 AL0,0x38,0x38,AL1
++ext_l1x_b_imm_imm_a | 00000837 02041d80 | EXT(L1X, B0, 0x20u, 0x20u, A0) | EXT .L1X B0,0x20,0x20,A0
++ext_l1x_b_imm_imm_al | 00000837 c2071d80 | EXT(L1X, B12, 0x20u, 0x20u, AL0) | EXT .L1X B12,0x20,0x20,AL0
++ext_l1x_b_imm_imm_d | 00000837 42041d80 | EXT(L1X, B0, 0x20u, 0x20u, D0) | EXT .L1X B0,0x20,0x20,D0
++ext_l2_b_imm_imm_b | 000007df 1e001d82 | EXT(L2, B0, 0x0u, 0x1fu, B7) | EXT .L2 B0,0,0x1f,B7
++ext_l2_b_imm_imm_bl | 0000083f c2001d82 | EXT(L2, B0, 0x20u, 0x20u, BL0) | EXT .L2 B0,0x20,0x20,BL0
++ext_l2_bl_imm_imm_b | 0000083f 02081d82 | EXT(L2, BL0, 0x20u, 0x20u, B0) | EXT .L2 BL0,0x20,0x20,B0
++ext_l2_bl_imm_imm_bl | 0000083f c6081d82 | EXT(L2, BL0, 0x20u, 0x20u, BL1) | EXT .L2 BL0,0x20,0x20,BL1
++ext_l2_bl_imm_imm_bm | 00000e3f 83881d82 | EXT(L2, BL0, 0x38u, 0x38u, BM0) | EXT .L2 BL0,0x38,0x38,BM0
++ext_l2x_a_imm_imm_bl | 0000083f c2051d82 | EXT(L2X, A4, 0x20u, 0x20u, BL0) | EXT .L2X A4,0x20,0x20,BL0
++ext_s1_a_imm_imm_a | 000007df 1e001d84 | EXT(S1, A0, 0x0u, 0x1fu, A7) | EXT .S1 A0,0,0x1f,A7
++ext_s1_al_imm_imm_a | 0000083f 02081d84 | EXT(S1, AL0, 0x20u, 0x20u, A0) | EXT .S1 AL0,0x20,0x20,A0
++ext_s1x_b_imm_imm_a | 00000e3f 03841d84 | EXT(S1X, B0, 0x38u, 0x38u, A0) | EXT .S1X B0,0x38,0x38,A0
++ext_s1x_b_imm_imm_d | 0000083f 7a041d84 | EXT(S1X, B0, 0x20u, 0x20u, D14) | EXT .S1X B0,0x20,0x20,D14
++ext_s2_b_imm_imm_b | 000007d7 1e001d86 | EXT(S2, B0, 0x0u, 0x1fu, B7) | EXT .S2 B0,0,0x1f,B7
++ext_s2_bl_imm_imm_bl | 00000837 c6081d86 | EXT(S2, BL0, 0x20u, 0x20u, BL1) | EXT .S2 BL0,0x20,0x20,BL1
++ext_s2x_a_imm_imm_bl | 00000837 ce051d86 | EXT(S2X, A4, 0x20u, 0x20u, BL3) | EXT .S2X A4,0x20,0x20,BL3
++extu_s2_b_imm_imm_bl | 00000c37 c6009dc6 | EXTU(S2, B2, 0x20u, 0x30u, BL1) | EXTU .S2 B2,0x20,0x30,BL1
++extuv_l2_vb_imm_imm_imm_bl | 0007061f c2318ca2 | EXTUV(L2, VB6, 0x3u, 0x30u, 0x38u, BL0) | EXTUV .L2 VB6,0x3,0x30,0x38,BL0
++extuv_s2_vb_imm_imm_imm_bl | 00070417 c2318ca6 | EXTUV(S2, VB6, 0x3u, 0x20u, 0x38u, BL0) | EXTUV .S2 VB6,0x3,0x20,0x38,BL0
++extv_l2_vb_imm_imm_imm_bl | 0005001f c2100ce2 | EXTV_VB(L2, 0u, 0x1u, 0x0u, 0x28u, 0u, 12u) | EXTV .L2 VB0,0x1,0,0x28,BL0
++extv_l2_vbl_imm_imm_imm_bl | 0000031f ca280ce2 | EXTV(L2, 0u, 0x2u, 0x18u, 0x0u, 2u) | EXTV .L2 VBL0,0x2,0x18,0,BL2
++extv_s2_vbl_imm_imm_imm_bl | 00000317 c2380ce6 | EXTV(S2, 0u, 0x3u, 0x18u, 0x0u, 0u) | EXTV .S2 VBL0,0x3,0x18,0,BL0
++hwaclose_s1_imm | 01e00004 | HWACLOSE(S1, 0) | HWACLOSE .S1 0
++hwalda_l2_se | 00cf0062 | HWALDA(L2, SE0) | HWALDA .L2 SE0
++hwalda_l2_vbl | 00c80062 | HWALDA(L2, VBL0) | HWALDA .L2 VBL0
++hwalda_l2_vbl1 | 00c84062 | HWALDA(L2, VBL1) | HWALDA .L2 VBL1
++hwalda_l2_vbl2 | 00c88062 | HWALDA(L2, VBL2) | HWALDA .L2 VBL2
++hwalda_l2_vbl3 | 00c8c062 | HWALDA(L2, VBL3) | HWALDA .L2 VBL3
++hwalda_l2_vbl7 | 00c9c062 | HWALDA(L2, VBL7) | HWALDA .L2 VBL7
++hwalda_l2_vb5 | 00c14062 | HWALDA(L2, VB5) | HWALDA .L2 VB5
++hwalda_n2_se | 000f208a | HWALDA(N2, SE0) | HWALDA .N2 SE0
++hwalda_n2_vb15 | 0003e08a | HWALDA(N2, VB15) | HWALDA .N2 VB15
++hwalda_n2_vbm1 | 0008608a | HWALDA(N2, VBM1) | HWALDA .N2 VBM1
++hwalda_n2_vbm3 | 0008e08a | HWALDA(N2, VBM3) | HWALDA .N2 VBM3
++hwaldab_l2_se_se | 03ff2602 | HWALDAB_SE0_SE1PP(L2) | HWALDAB .L2 SE0,SE1++
++hwaldab_l2_se_vb | 000fa602 | HWALDAB_SE0PP_VB(L2, 0) | HWALDAB .L2 SE0++,VB0
++hwaldab_l2_se_vbl | 020fa602 | HWALDAB_SE0PP_VBL(L2, 0) | HWALDAB .L2 SE0++,VBL0
++hwaldab_l2_vbl_se | 03f86602 | HWALDAB_VBL_SE1PP(L2, 1) | HWALDAB .L2 VBL1,SE1++
++hwaldab_n2_se_vb | 000fa14a | HWALDAB_SE0PP_VB(N2, 0) | HWALDAB .N2 SE0++,VB0
++hwaldab_n2_se_vbm | 020fa14a | HWALDAB_SE0PP_VBM(N2, 0) | HWALDAB .N2 SE0++,VBM0
++hwaldb_l2_se | 00cfc0a2 | HWALDB(L2, SE1PP) | HWALDB .L2 SE1++
++hwaldb_l2_vb | 00c240a2 | HWALDB(L2, VB9) | HWALDB .L2 VB9
++hwaldb_l2_vbl | 00c800a2 | HWALDB(L2, VBL0) | HWALDB .L2 VBL0
++hwaldb_n2_vb | 0010200a | HWALDB(N2, VB0) | HWALDB .N2 VB0
++hwaldb_n2_vbm | 0018200a | HWALDB(N2, VBM0) | HWALDB .N2 VBM0
++hwaldbc_l2_se_se | 03ffa642 | HWALDBC_SE(L2) | HWALDBC .L2 SE0++,SE1++
++hwaldbc_l2_se_vbl | 020fe642 | HWALDBC_SE_VBL(L2, 1, 0) | HWALDBC .L2 SE1++,VBL0
++hwaldbc_l2_vbl_se | 03e86642 | HWALDBC_VBL_SE(L2, 1, 0) | HWALDBC .L2 VBL1,SE0++
++hwaldbc_l2_vbl_vbl | 02086642 | HWALDBC(L2, 1, 0) | HWALDBC .L2 VBL1,VBL0
++hwaldc_l2_vbl | 00c800e2 | HWALDC(L2, VBL0) | HWALDC .L2 VBL0
++hwaop_s1_none | 01f00024 | HWAOP(S1, LDA) | HWAOP .S1
++hwaop_s1_sa | 01f1c024 | HWAOP(S1, SA3) | HWAOP .S1 SA3
++hwaopen_c2_pair_vb_imm_mma | 00001d4e | HWAOPEN(C2, CUCR1_CUCR0, VB0, 0x0u, MMA0) | HWAOPEN .C2 CUCR1:CUCR0,VB0,0,MMA0
++hwaopen_c2_pair_vbm_imm_mma | 02001d4e | HWAOPEN(C2, CUCR1_CUCR0, VBM0, 0x0u, MMA0) | HWAOPEN .C2 CUCR1:CUCR0,VBM0,0,MMA0
++hwaopen_l2_vb_vb_imm_mma | 0300001d 28002682 | HWAOPEN_P(PRED_NOT(A0), L2, VB0, VB0, 0xau, MMA0) | [!A0] HWAOPEN .L2 VB0,VB0,0xa,MMA0
++hwaopen_l2_vbl_vb_imm_mma | 0200001d 24082682 | HWAOPEN_P(PRED(A0), L2, VBL0, VB0, 0x9u, MMA0) | [A0] HWAOPEN .L2 VBL0,VB0,0x9,MMA0
++hwaopen_l2_vbl_vbl_imm_mma | 22082682 | HWAOPEN(L2, VBL0, VBL0, 0x8u, MMA0) | HWAOPEN .L2 VBL0,VBL0,0x8,MMA0
++hwaopxfer_m1_mma | 00100008 | HWAOPXFER(M1) | HWAOPXFER .M1 MMA_ANY
++hwaopxfer_m1_sa_mma | 00110008 | HWAOPXFER_A(M1, SA0) | HWAOPXFER .M1 SA0,MMA_ANY
++hwaopxfer_s1_mma | 01f00064 | HWAOPXFER(S1) | HWAOPXFER .S1 MMA_ANY
++hwaopxfer_s1_sa_mma | 01f1c064 | HWAOPXFER_A(S1, SA3) | HWAOPXFER .S1 SA3,MMA_ANY
++hwaopxferb_m1_mma_psa | 70100008 | HWAOPXFERB(M1, LDA, PSA0ADV) | HWAOPXFERB .M1 MMA_ANY,PSA0++
++hwaopxferb_m1_sa_mma_psa | 7415c008 | HWAOPXFERB(M1, SA3ADV, PSA1ADV) | HWAOPXFERB .M1 SA3++,MMA_ANY,PSA1++
++hwaopxferb_s1_mma_psa | 71f00064 | HWAOPXFERB(S1, LDA, PSA0ADV) | HWAOPXFERB .S1 MMA_ANY,PSA0++
++hwaopxferb_s1_sa_mma_psa | 75f1c064 | HWAOPXFERB(S1, SA3, PSA1ADV) | HWAOPXFERB .S1 SA3,MMA_ANY,PSA1++
++hwaopxferh_s1_sa_mma_psa | b5f1c064 | HWAOPXFERH(S1, SA3, PSA1ADV) | HWAOPXFERH .S1 SA3,MMA_ANY,PSA1++
++hwarcvs_m2_imm_mma_vb | 000000ca | HWARCVS(M2, 0x0, MMA0, VB0) | HWARCVS .M2 0,MMA0,VB0
++hwarcvs_m2_imm_mma_vbl | c00000ca | HWARCVS(M2, 0x0, MMA0, VBL0) | HWARCVS .M2 0,MMA0,VBL0
++hwarcvs_m2_imm_mma_vbm | 800000ca | HWARCVS(M2, 0x0, MMA0, VBM0) | HWARCVS .M2 0,MMA0,VBM0
++hwarcvs_s2_imm_mma_vb | 21e000a6 | HWARCVS(S2, 0x0, MMA0, VB8) | HWARCVS .S2 0,MMA0,VB8
++hwarcvs_s2_imm_mma_vbl | c1e000a6 | HWARCVS(S2, 0x0, MMA0, VBL0) | HWARCVS .S2 0,MMA0,VBL0
++hwarcvs_s2_imm_mma_vbm | 91e000a6 | HWARCVS(S2, 0x0, MMA0, VBM4) | HWARCVS .S2 0,MMA0,VBM4
++hwaxfer_l1_ctrl_mma | 01e28060 | HWAXFER(L1, HWA_STATUS, MMA_ANY) | HWAXFER .L1 HWA_STATUS,MMA_ANY
++hwaxferb_l1_ctrl_mma_psa | 75e00060 | HWAXFERB(L1, CMAT, 1, 1) | HWAXFERB .L1 CMAT,MMA_ANY,PSA1++
++hwaxferb_n1_ctrl_mma_psa | 700020c8 | HWAXFERB(N1, CMAT, 0, 1) | HWAXFERB .N1 CMAT,MMA_ANY,PSA0++
++hwaxferh_l1_ctrl_mma_psa | b5e00060 | HWAXFERH(L1, CMAT, 1, 1) | HWAXFERH .L1 CMAT,MMA_ANY,PSA1++
++ilutinitb_s2_b_vbl_imm | 02007ac6 | ILUTINITB(B1) | ILUTINITB .S2 B1,VBL0,0
++ilutinitb_s2_bl_vbl_imm | 02087ac6 | ILUTINITB(BL1) | ILUTINITB .S2 BL1,VBL0,0
++ilutinitb_s2x_a_vbl_imm | 02047ac6 | ILUTINITB(A1) | ILUTINITB .S2X A1,VBL0,0
++ilutinith_s2x_a_vbl_imm | 02047ae6 | ILUTINITH(0) | ILUTINITH .S2X A1,VBL0,0
++ilutrdhwab_s2_imm_mma_vb | 00002be6 | ILUTRDHWAB(VB0) | ILUTRDHWAB .S2 0,MMA0,VB0
++ilutrdhwab_s2_imm_mma_vbl | c4002be6 | ILUTRDHWAB(VBL1) | ILUTRDHWAB .S2 0,MMA0,VBL1
++ilutrdhwah_s2_imm_mma_vb | 000022a6 | ILUTRDHWAH(VB0) | ILUTRDHWAH .S2 0,MMA0,VB0
++ldb_d1_mema_al | c1500d0c | LDB(D1, A0, 0x15u, AL0) | LDB .D1 *A0(0x15),AL0
++ldb_d1_mema_b | 44e02d0c | LDB_R(D1, A0, A14, B1) | LDB .D1 *A0(A14),B1
++ldb_d1_memd_b | 40080d0c | LDB(D1, D0, 0x0u, B0) | LDB .D1 *D0(0),B0
++ldb_d2_mema_bm | f110ad14 | LDB_R(D2, A1, D1, BM0) | LDB .D2 *A1(D1),BM0
++ldb_d2_memd_b | 400f8d14 | LDB(D2, D15, 0x0u, B0) | LDB .D2 *D15(0),B0
++ldd_d1_mema_a | 00020d6c | LDD(D1, A4, 0x0u, A0) | LDD .D1 *A4(0),A0
++ldd_d1_mema_al | c104ad6c | LDD_R(D1, A9, D0, AL0) | LDD .D1 *A9(D0),AL0
++ldd_d1_mema_d | b5020d6c | LDD(D1, A4, 0x80u, D13) | LDD .D1 *A4(128),D13
++ldd_d1_memd_a | 00280d6c | LDD(D1, D0, 0x10u, A0) | LDD .D1 *D0(0x10),A0
++ldd_d1_memd_al | c1080d6c | LDD(D1, D0, 0x80u, AL0) | LDD .D1 *D0(0x80),AL0
++ldd_d1_memd_b | 40980d6c | LDD(D1, D0, 0x48u, B0) | LDD .D1 *D0(0x48),B0
++ldd_d1_memd_d | 84380d6c | LDD(D1, D0, 0x18u, D1) | LDD .D1 *D0(0x18),D1
++ldd_d2_memd_a | 00580d74 | LDD(D2, D0, 0x28u, A0) | LDD .D2 *D0(0x28),A0
++ldd_d2_memd_am | e0780d74 | LDD(D2, D0, 0x38u, AM0) | LDD .D2 *D0(0x38),AM0
++ldd_d2_memd_b | 400f8d74 | LDD(D2, D15, 0x0u, B0) | LDD .D2 *D15(0),B0
++ldh_d1_mema_a | 04c58d2c | LDH(D1, A11, 0x18u, A1) | LDH .D1 *A11(0x18),A1
++ldh_d2_memd_am | e51f2d34 | LDH_R(D2, D14, D1, AM1) | LDH .D2 *D14(D1),AM1
++ldh_d2_memd_b | 400f8d34 | LDH(D2, D15, 0x0u, B0) | LDH .D2 *D15(0),B0
++ldub_d1_mema_a | 10942f0c | LDUB_R(D1, A8, A9, A4) | LDUB .D1 *A8(A9),A4
++ldub_d1_mema_b | 0000007f 41001f0c | LDUB(D1, A0, 0x70u, B0) | LDUB .D1 *A0(0x70),B0
++ldub_d1_mema_bl | d0000f0c | LDUB(D1, A0, 0x0u, BL0) | LDUB .D1 *A0(0),BL0
++ldub_d1_memd_b | 40080f0c | LDUB(D1, D0, 0x0u, B0) | LDUB .D1 *D0(0),B0
++ldub_d1_memd_bl | d4194f0c | LDUB_POST(D1, D2, 0x1u, BL1) | LDUB .D1 *D2++(0x1),BL1
++ldub_d1_memd_d | 0000005f 800c1f0c | LDUB(D1, D8, 0x40u, D0) | LDUB .D1 *D8(0x40),D0
++ldub_d2_mema_b | 4881af14 | LDUB_R(D2, A3, A8, B2) | LDUB .D2 *A3(A8),B2
++ldub_d2_mema_bl | d0008314 | LDUB_P(PRED(A0), D2, A1, 0x0u, BL0) | [A0] LDUB .D2 *A1(0),BL0
++ldub_d2_memd_b | 400f8f14 | LDUB(D2, D15, 0x0u, B0) | LDUB .D2 *D15(0),B0
++lduh_d1_mema_a | 04c58f2c | LDUH(D1, A11, 0x18u, A1) | LDUH .D1 *A11(0x18),A1
++lduh_d2_memd_b | 400f8f34 | LDUH(D2, D15, 0x0u, B0) | LDUH .D2 *D15(0),B0
++lduw_d1_mema_b | 40008f4c | LDUW(D1, A1, 0x0u, B0) | LDUW .D1 *A1(0),B0
++lduw_d1_mema_bm | 000000bf f180974c | LDUW_P(PRED_NOT(A0), D1, A1, 0xb8u, BM0) | [!A0] LDUW .D1 *A1(0xb8),BM0
++lduw_d1_mema_d | 89122f4c | LDUW_R(D1, A4, D1, D2) | LDUW .D1 *A4(D1),D2
++lduw_d1_memd_bl | d8196f4c | LDUW_SA1(D1, D2, SA1, BL2) | LDUW .D1 *D2(SA1++),BL2
++lduw_d2_memd_b | 400f8f54 | LDUW(D2, D15, 0x0u, B0) | LDUW .D2 *D15(0),B0
++ldw_d1_mema_a | 11022d4c | LDW_R(D1, A4, D0, A4) | LDW .D1 *A4(D0),A4
++ldw_d1_mema_al | c1500d4c | LDW(D1, A0, 0x54u, AL0) | LDW .D1 *A0(0x54),AL0
++ldw_d1_mema_am | e0100d4c | LDW(D1, A0, 0x4u, AM0) | LDW .D1 *A0(0x4),AM0
++ldw_d1_mema_b | 40a08d4c | LDW(D1, A1, 0x28u, B0) | LDW .D1 *A1(0x28),B0
++ldw_d1_mema_bl | 0000011f d0001d4c | LDW(D1, A0, 0x100u, BL0) | LDW .D1 *A0(0x100),BL0
++ldw_d1_mema_bm | f0800d4c | LDW(D1, A0, 0x20u, BM0) | LDW .D1 *A0(0x20),BM0
++ldw_d1_mema_d | 0000011f 80401d4c | LDW(D1, A0, 0x104u, D0) | LDW .D1 *A0(0x104),D0
++ldw_d1_memd_al | 000000ff c1481d4c | LDW(D1, D0, 0xf4u, AL0) | LDW .D1 *D0(0xf4),AL0
++ldw_d1_memd_b | 40380d4c | LDW(D1, D0, 0xcu, B0) | LDW .D1 *D0(0xc),B0
++ldw_d1_memd_d | 88882d4c | LDW_R(D1, D0, A8, D2) | LDW .D1 *D0(A8),D2
++ldw_d2_mema_a | 000000f7 04801d54 | LDW(D2, A0, 0xe8u, A1) | LDW .D2 *A0(0xe8),A1
++ldw_d2_mema_al | c1400d54 | LDW(D2, A0, 0x50u, AL0) | LDW .D2 *A0(0x50),AL0
++ldw_d2_mema_am | e0300d54 | LDW(D2, A0, 0xcu, AM0) | LDW .D2 *A0(0xc),AM0
++ldw_d2_mema_b | 00000117 40401d54 | LDW(D2, A0, 0x104u, B0) | LDW .D2 *A0(0x104),B0
++ldw_d2_mema_bl | d0200d54 | LDW(D2, A0, 0x8u, BL0) | LDW .D2 *A0(0x8),BL0
++ldw_d2_memd_al | 000000b7 c0081d54 | LDW(D2, D0, 0xa0u, AL0) | LDW .D2 *D0(0xa0),AL0
++ldw_d2_memd_b | 400f8d54 | LDW(D2, D15, 0x0u, B0) | LDW .D2 *D15(0),B0
++maskb_p2_imm_p | 0180001a | MASKB_IMM(0x0u, 0) | MASKB .P2 0,P0
++maskb_p2_psa_p | 0000001a | MASKB_PSA(0x0u, 0) | MASKB .P2 PSA0,P0
++maskb_s2_b_p | 00a00006 | MASKB_S(S2, B0, 0) | MASKB .S2 B0,P0
++maskb_s2x_a_p | 00a40006 | MASKB_S(S2X, A0, 0) | MASKB .S2X A0,P0
++maskh_p2_psa_p | 0190001a | MASKH_PSA(0x0u, 0) | MASKH .P2 PSA0,P0
++moddw_l1_a_a_a | 14006a00 | MODDW(L1, A1, A0, A5) | MODDW .L1 A1,A0,A5
++moduw_l1_a_a_a | 14006ac0 | MODUW(L1, A1, A0, A5) | MODUW .L1 A1,A0,A5
++moduw_l1x_b_al_d | 42276ac0 | MODUW(L1X, B13, AL2, D0) | MODUW .L1X B13,AL2,D0
++modw_l1_a_a_a | 0072ea40 | MODW(L1, A11, A7, A0) | MODW .L1 A11,A7,A0
++modw_l1x_b_a_al | c4e66a40 | MODW(L1X, B9, A14, AL1) | MODW .L1X B9,A14,AL1
++mpydd_n1_a_am_d | 42103ba8 | MPYDD(N1, A0, AM1, D0) | MPYDD .N1 A0,AM1,D0
++mpydd_n1x_b_am_d | 42047ba8 | MPYDD(N1X, B1, AM0, D0) | MPYDD .N1X B1,AM0,D0
++mpydd_n2_b_b_b | 14007baa | MPYDD(N2, B1, B0, B5) | MPYDD .N2 B1,B0,B5
++mpydd_n2x_a_bm_b | 02043baa | MPYDD(N2X, A0, BM0, B0) | MPYDD .N2X A0,BM0,B0
++mpyhw_m1_am_am_d | 42180e08 | MPYHW(M1, AM0, AM1, D0) | MPYHW .M1 AM0,AM1,D0
++mpyhw_m2_b_bm_bl | c2000e0a | MPYHW(M2, B0, BM0, BL0) | MPYHW .M2 B0,BM0,BL0
++mpysuhw_m1_am_am_d | 42084e48 | MPYSUHW(M1, AM1, AM0, D0) | MPYSUHW .M1 AM1,AM0,D0
++mpysuhw_m2_bm_b_bl | c0080e4a | MPYSUHW(M2, BM0, B0, BL0) | MPYSUHW .M2 BM0,B0,BL0
++mpyww_m1_a_a_a | 14005928 | MPYWW(M1, A1, A0, A5) | MPYWW .M1 A1,A0,A5
++mpyww_m1_a_am_a | 06001928 | MPYWW(M1, A0, AM0, A1) | MPYWW .M1 A0,AM0,A1
++mpyww_m2_b_b_b | 1400592a | MPYWW(M2, B1, B0, B5) | MPYWW .M2 B1,B0,B5
++mpyww_m2_b_b_bl | c010192a | MPYWW(M2, B0, B1, BL0) | MPYWW .M2 B0,B1,BL0
++mpyww_m2_bm_b_bl | c008192a | MPYWW(M2, BM0, B0, BL0) | MPYWW .M2 BM0,B0,BL0
++mpyww_m2x_a_b_b | 10f7592a | MPYWW(M2X, A13, B15, B4) | MPYWW .M2X A13,B15,B4
++mpyww_n1_a_a_a | 08103b88 | MPYWW(N1, A0, A1, A2) | MPYWW .N1 A0,A1,A2
++mpyww_n1_a_a_al | c0c2fb88 | MPYWW(N1, A11, A12, AL0) | MPYWW .N1 A11,A12,AL0
++mpyww_n1_a_a_am | 80103b88 | MPYWW(N1, A0, A1, AM0) | MPYWW .N1 A0,A1,AM0
++mpyww_n1_a_a_d | 40103b88 | MPYWW(N1, A0, A1, D0) | MPYWW .N1 A0,A1,D0
++mpyww_n1_a_am_a | 06003b88 | MPYWW(N1, A0, AM0, A1) | MPYWW .N1 A0,AM0,A1
++mpyww_n1_a_am_am | 82003b88 | MPYWW(N1, A0, AM0, AM0) | MPYWW .N1 A0,AM0,AM0
++mpyww_n1_a_am_d | 42003b88 | MPYWW(N1, A0, AM0, D0) | MPYWW .N1 A0,AM0,D0
++mpyww_n1_am_am_a | 02183b88 | MPYWW(N1, AM0, AM1, A0) | MPYWW .N1 AM0,AM1,A0
++mpyww_n1_am_am_am | 86183b88 | MPYWW(N1, AM0, AM1, AM1) | MPYWW .N1 AM0,AM1,AM1
++mpyww_n1x_b_am_a | 3e077b88 | MPYWW(N1X, B13, AM0, A15) | MPYWW .N1X B13,AM0,A15
++mpyww_n1x_b_am_am | 82043b88 | MPYWW(N1X, B0, AM0, AM0) | MPYWW .N1X B0,AM0,AM0
++mpyww_n2_b_b_b | 00f3bb8a | MPYWW(N2, B14, B15, B0) | MPYWW .N2 B14,B15,B0
++mpyww_n2_b_b_bm | 80103b8a | MPYWW(N2, B0, B1, BM0) | MPYWW .N2 B0,B1,BM0
++mpyww_n2_b_bm_b | 06003b8a | MPYWW(N2, B0, BM0, B1) | MPYWW .N2 B0,BM0,B1
++mpyww_n2_b_bm_bl | c2003b8a | MPYWW(N2, B0, BM0, BL0) | MPYWW .N2 B0,BM0,BL0
++mpyww_n2_b_bm_bm | 86003b8a | MPYWW(N2, B0, BM0, BM1) | MPYWW .N2 B0,BM0,BM1
++mpyww_n2_bm_b_bl | c0083b8a | MPYWW(N2, BM0, B0, BL0) | MPYWW .N2 BM0,B0,BL0
++mpyww_n2x_a_b_bl | dcf7fb8a | MPYWW(N2X, A15, B15, BL7) | MPYWW .N2X A15,B15,BL7
++mpyww_n2x_a_bm_bm | 86043b8a | MPYWW(N2X, A0, BM0, BM1) | MPYWW .N2X A0,BM0,BM1
++mv_c2_b_b | 2902d00e | MV(C2, B11, B10) | MV .C2 B11,B10
++mv_c2x_a_b | 2106100e | MV(C2X, A8, B8) | MV .C2X A8,B8
++mv_d1_a_a | 0103bfbc | MV(D1, A14, A0) | MV .D1 A14,A0
++mv_d1_a_al | c1003fbc | MV(D1, A0, AL0) | MV .D1 A0,AL0
++mv_d1_a_am | 81207fbc | MV_P(PRED(A0), D1, A1, AM0) | [A0] MV .D1 A1,AM0
++mv_d1_a_d | 41003fbc | MV(D1, A0, D0) | MV .D1 A0,D0
++mv_d1_d_a | 01083fbc | MV(D1, D0, A0) | MV .D1 D0,A0
++mv_d1_d_al | c1083fbc | MV(D1, D0, AL0) | MV .D1 D0,AL0
++mv_d1_d_am | 81083fbc | MV(D1, D0, AM0) | MV .D1 D0,AM0
++mv_d1_d_d | 45083fbc | MV(D1, D0, D1) | MV .D1 D0,D1
++mv_d2_a_a | 05003ffc | MV(D2, A0, A1) | MV .D2 A0,A1
++mv_d2_a_al | c1003ffc | MV(D2, A0, AL0) | MV .D2 A0,AL0
++mv_d2_a_d | 41003ffc | MV(D2, A0, D0) | MV .D2 A0,D0
++mv_d2_d_a | 01083ffc | MV(D2, D0, A0) | MV .D2 D0,A0
++mv_d2_d_al | c1083ffc | MV(D2, D0, AL0) | MV .D2 D0,AL0
++mv_d2_d_d | 5d083ffc | MV(D2, D0, D7) | MV .D2 D0,D7
++mv_d2x_b_d | 7904fffc | MV(D2X, B3, D14) | MV .D2X B3,D14
++mv_l1_a_a | 1d000800 | MV(L1, A0, A7) | MV .L1 A0,A7
++mv_l1_a_d | 41000800 | MV(L1, A0, D0) | MV .L1 A0,D0
++mv_l1_al_a | 01080800 | MV(L1, AL0, A0) | MV .L1 AL0,A0
++mv_l1x_b_a | 29040800 | MV(L1X, B0, A10) | MV .L1X B0,A10
++mv_l1x_b_al | c1040800 | MV(L1X, B0, AL0) | MV .L1X B0,AL0
++mv_l1x_b_d | 41040800 | MV(L1X, B0, D0) | MV .L1X B0,D0
++mv_l2_b_b | 05000802 | MV(L2, B0, B1) | MV .L2 B0,B1
++mv_l2_b_bl | c1000802 | MV(L2, B0, BL0) | MV .L2 B0,BL0
++mv_l2_bl_b | 01080802 | MV(L2, BL0, B0) | MV .L2 BL0,B0
++mv_l2_bl_bl | c5080802 | MV(L2, BL0, BL1) | MV .L2 BL0,BL1
++mv_l2_bl_bm | 85080802 | MV(L2, BL0, BM1) | MV .L2 BL0,BM1
++mv_l2x_a_b | 09060802 | MV(L2X, A8, B2) | MV .L2X A8,B2
++mv_l2x_a_bl | c1040802 | MV(L2X, A0, BL0) | MV .L2X A0,BL0
++mv_l2x_a_bm | 81040802 | MV(L2X, A0, BM0) | MV .L2X A0,BM0
++mv_m1_a_a | 05000808 | MV(M1, A0, A1) | MV .M1 A0,A1
++mv_m1_a_al | c1000808 | MV(M1, A0, AL0) | MV .M1 A0,AL0
++mv_m1_a_am | 81000808 | MV(M1, A0, AM0) | MV .M1 A0,AM0
++mv_m1_a_d | 41000808 | MV(M1, A0, D0) | MV .M1 A0,D0
++mv_m1_am_d | 4d088808 | MV(M1, AM2, D3) | MV .M1 AM2,D3
++mv_m1x_b_a | 01040808 | MV(M1X, B0, A0) | MV .M1X B0,A0
++mv_m1x_b_al | f9040808 | MV(M1X, B0, AL14) | MV .M1X B0,AL14
++mv_m2_b_b | 1d00080a | MV(M2, B0, B7) | MV .M2 B0,B7
++mv_m2_b_bl | c100080a | MV(M2, B0, BL0) | MV .M2 B0,BL0
++mv_m2x_a_b | 0104080a | MV(M2X, A0, B0) | MV .M2X A0,B0
++mv_p2_p_p | 0480001a | MV(P2, P0, P1) | MV .P2 P0,P1
++mv_s1_a_a | 1d000804 | MV(S1, A0, A7) | MV .S1 A0,A7
++mv_s1_a_d | 41000804 | MV(S1, A0, D0) | MV .S1 A0,D0
++mv_s1_al_a | 01080804 | MV(S1, AL0, A0) | MV .S1 AL0,A0
++mv_s1x_b_a | 01040804 | MV(S1X, B0, A0) | MV .S1X B0,A0
++mv_s1x_b_al | c1040804 | MV(S1X, B0, AL0) | MV .S1X B0,AL0
++mv_s1x_b_d | 41040804 | MV(S1X, B0, D0) | MV .S1X B0,D0
++mv_s2_b_b | 1d000806 | MV(S2, B0, B7) | MV .S2 B0,B7
++mv_s2_b_bl | c1300806 | MV_P(PRED_NOT(A0), S2, B0, BL0) | [!A0] MV .S2 B0,BL0
++mv_s2_bl_b | 01080806 | MV(S2, BL0, B0) | MV .S2 BL0,B0
++mv_s2x_a_b | 01040806 | MV(S2X, A0, B0) | MV .S2X A0,B0
++mv_s2x_a_bl | c1040806 | MV(S2X, A0, BL0) | MV .S2X A0,BL0
++mv_s2x_a_bm | 81040806 | MV(S2X, A0, BM0) | MV .S2X A0,BM0
++mvc_c2_ctrl_ctrl | 0111002e | MVC(C2, CUCR4, CUCR0) | MVC .C2 CUCR4,CUCR0
++mvc_c2_ctrl_vb | 011000ce | MVC(C2, CUCR0, VB0) | MVC .C2 CUCR0,VB0
++mvc_c2_vb_ctrl | 0910408e | MVC(C2, VB1, CUCR2) | MVC .C2 VB1,CUCR2
++mvc_c2_vbm_ctrl | 0118008e | MVC(C2, VBM0, CUCR0) | MVC .C2 VBM0,CUCR0
++mvc_s1_a_ctrl | 00536804 | MVC(S1, A13, RP) | MVC .S1 A13,RP
++mvc_s1_al_ctrl | 30d82804 | MVC(S1, AL0, ECR525) | MVC .S1 AL0,ECR525
++mvc_s1_ctrl_a | 00016844 | MVC(S1, RP, A0) | MVC .S1 RP,A0
++mvc_s1_ctrl_d | 4000e844 | MVC(S1, TSC, D0) | MVC .S1 TSC,D0
++mvc_s1x_b_ctrl | 31d42804 | MVC(S1X, B0, ECR541) | MVC .S1X B0,ECR541
++mvdly2_l1_a_a | 01010840 | MVDLY2(L1, A4, A0) | MVDLY2 .L1 A4,A0
++mvdly2_l1_al_a | 01080840 | MVDLY2(L1, AL0, A0) | MVDLY2 .L1 AL0,A0
++mvdly3_s1_a_a | 01000884 | MVDLY3(S1, A0, A0) | MVDLY3 .S1 A0,A0
++mvdly3_s1_al_a | 01080884 | MVDLY3(S1, AL0, A0) | MVDLY3 .S1 AL0,A0
++mvdly4_l1_a_a | 1d0008c0 | MVDLY4(L1, A0, A7) | MVDLY4 .L1 A0,A7
++mvdly4_l1_a_am | 810008c0 | MVDLY4(L1, A0, AM0) | MVDLY4 .L1 A0,AM0
++mvdly4_l2_b_b | 1d0008c2 | MVDLY4(L2, B0, B7) | MVDLY4 .L2 B0,B7
++mvdly4_m1_a_a | 1d000848 | MVDLY4(M1, A0, A7) | MVDLY4 .M1 A0,A7
++mvdly4_m1_am_a | 01080848 | MVDLY4(M1, AM0, A0) | MVDLY4 .M1 AM0,A0
++mvdly4_m2_b_b | 1d00084a | MVDLY4(M2, B0, B7) | MVDLY4 .M2 B0,B7
++mvdly4_n1_a_a | 1d002108 | MVDLY4(N1, A0, A7) | MVDLY4 .N1 A0,A7
++mvdly4_n1_am_am | 85082108 | MVDLY4(N1, AM0, AM1) | MVDLY4 .N1 AM0,AM1
++mvdly4_n2_b_b | 1d00210a | MVDLY4(N2, B0, B7) | MVDLY4 .N2 B0,B7
++mvdly4_s1_a_a | 1d0008c4 | MVDLY4(S1, A0, A7) | MVDLY4 .S1 A0,A7
++mvdly4_s2_b_b | 1d0008c6 | MVDLY4(S2, B0, B7) | MVDLY4 .S2 B0,B7
++mvk32_l1_imm_al | f8e01880 | MVK32(L1, -0x80ll, AL14) | MVK32 .L1 -0x80,AL14
++mvk32_l2_imm_b | 00001882 | MVK32(L2, 0x0ll, B0) | MVK32 .L2 0,B0
++mvk32_l2_imm_bl | 0300001d c0ffd882 | MVK32_P(PRED_NOT(A0), L2, -0x1ll, BL0) | [!A0] MVK32 .L2 -0x1,BL0
++mvk32_s1_imm_a | 00001884 | MVK32(S1, 0x0ll, A0) | MVK32 .S1 0,A0
++mvk32_s2_imm_b | 00001886 | MVK32(S2, 0x0ll, B0) | MVK32 .S2 0,B0
++mvk64_l1_imm_a | fffffff7 ffffffff 12ffd8c0 | MVK64(L1, 0xffffffffffffffffull, A4) | MVK64 .L1 0xffffffffffffffff,A4
++mvk64_l1_imm_al | 00000017 8000001f c20018c0 | MVK64(L1, 0x8000000000000000ull, AL0) | MVK64 .L1 -0x8000000000000000,AL0
++mvk64_l2_imm_b | 00000017 0000001f 020018c2 | MVK64(L2, 0x0ull, B0) | MVK64 .L2 0,B0
++mvk64_s1_imm_a | 00000017 0000001f 020018c4 | MVK64(S1, 0x0ull, A0) | MVK64 .S1 0,A0
++mvk64_s1_imm_d | 00000017 0000001f 420398c4 | MVK64(S1, 0xeull, D0) | MVK64 .S1 0xe,D0
++mvk64_s2_imm_b | 00000017 0000001f 020018c6 | MVK64(S2, 0x0ull, B0) | MVK64 .S2 0,B0
++mvku32_l1_imm_a | 00001840 | MVKU32(L1, 0x0u, A0) | MVKU32 .L1 0,A0
++mvku32_l1_imm_al | c0005840 | MVKU32(L1, 0x1u, AL0) | MVKU32 .L1 0x1,AL0
++mvku32_l1_imm_am | 3000001d 80001840 | MVKU32_P(PRED_NOT(A0), L1, 0x0u, AM0) | [!A0] MVKU32 .L1 0,AM0
++mvku32_l1_imm_d | 40005840 | MVKU32(L1, 0x1u, D0) | MVKU32 .L1 0x1,D0
++mvku32_l2_imm_b | 00005842 | MVKU32(L2, 0x1u, B0) | MVKU32 .L2 0x1,B0
++mvku32_l2_imm_bl | ffffffff c307d842 | MVKU32(L2, 0xffffffffu, BL0) | MVKU32 .L2 0xffffffff,BL0
++mvku32_l2_imm_bm | 80001842 | MVKU32(L2, 0x0u, BM0) | MVKU32 .L2 0,BM0
++mvku32_s1_imm_a | 1c001844 | MVKU32(S1, 0x0u, A7) | MVKU32 .S1 0,A7
++mvku32_s1_imm_al | c0005844 | MVKU32(S1, 0x1u, AL0) | MVKU32 .S1 0x1,AL0
++mvku32_s1_imm_d | 40001844 | MVKU32(S1, 0x0u, D0) | MVKU32 .S1 0,D0
++mvku32_s2_imm_b | 00001846 | MVKU32(S2, 0x0u, B0) | MVKU32 .S2 0,B0
++mvku32_s2_imm_bl | fffffff7 c307d846 | MVKU32(S2, 0xffffffffu, BL0) | MVKU32 .S2 0xffffffff,BL0
++mvku32_s2_imm_bm | 0003001d 80005846 | MVKU32_P(PRED_NOT(A0), S2, 0x1u, BM0) | [!A0] MVKU32 .S2 0x1,BM0
++nlcinitw_s1_a_imm_imm | 04102884 | NLCINITW(S1, A0, 0x1u, 0x0u) | NLCINITW .S1 A0,0x1,0
++nlcinitw_s1x_b_imm_imm | 04142884 | NLCINITW(S1X, B0, 0x1u, 0x0u) | NLCINITW .S1X B0,0x1,0
++nop__imm | 0000084e | NOP(1u) | NOP  0x1
++ord_l1_a_imm_a | 14002560 | ORD(L1, A0, 0x0u, A5) | ORD .L1 A0,0,A5
++ord_l1_al_imm_a | 2000001d 04182560 | ORD_P(PRED(A0), L1, AL0, 0x1u, A1) | [A0] ORD .L1 AL0,0x1,A1
++ord_l2_b_imm_b | 14002562 | ORD(L2, B0, 0x0u, B5) | ORD .L2 B0,0,B5
++ord_s1_a_imm_a | 14002564 | ORD(S1, A0, 0x0u, A5) | ORD .S1 A0,0,A5
++ord_s2_b_imm_b | 14002566 | ORD(S2, B0, 0x0u, B5) | ORD .S2 B0,0,B5
++orw_c2_bm_imm_bm | 8c48924e | ORW_I(C2, BM2, 0x4u, BM3) | ORW .C2 BM2,0x4,BM3
++orw_d1_d_d_al | c218033c | ORW(D1, D0, D1, AL0) | ORW .D1 D0,D1,AL0
++orw_l1_a_a_a | 14004740 | ORW(L1, A1, A0, A5) | ORW .L1 A1,A0,A5
++orw_l1x_b_imm_a | 00000057 3b044440 | ORW_I(L1X, B1, 0x50u, A14) | ORW .L1X B1,0x50,A14
++orw_l2_b_bl_b | 0300001d 06000742 | ORW_P(PRED_NOT(A0), L2, B0, BL0, B1) | [!A0] ORW .L2 B0,BL0,B1
++orw_l2_bl_b_b | 04080742 | ORW(L2, BL0, B0, B1) | ORW .L2 BL0,B0,B1
++orw_l2_bl_bl_b | 02084742 | ORW(L2, BL1, BL0, B0) | ORW .L2 BL1,BL0,B0
++orw_l2_bl_bl_bl | c2180742 | ORW(L2, BL0, BL1, BL0) | ORW .L2 BL0,BL1,BL0
++orw_l2_bl_bl_bm | 82180742 | ORW(L2, BL0, BL1, BM0) | ORW .L2 BL0,BL1,BM0
++orw_l2_bl_imm_bm | 0000005f 82180442 | ORW_I(L2, BL0, 0x41u, BM0) | ORW .L2 BL0,0x41,BM0
++orw_l2x_a_bl_bl | c2040742 | ORW(L2X, A0, BL0, BL0) | ORW .L2X A0,BL0,BL0
++orw_l2x_a_bl_bm | 82040742 | ORW(L2X, A0, BL0, BM0) | ORW .L2X A0,BL0,BM0
++orw_m1_a_a_a | 14004748 | ORW(M1, A1, A0, A5) | ORW .M1 A1,A0,A5
++orw_m1x_b_am_al | c2058748 | ORW(M1X, B6, AM0, AL0) | ORW .M1X B6,AM0,AL0
++orw_m2_b_b_b | 1400474a | ORW(M2, B1, B0, B5) | ORW .M2 B1,B0,B5
++orw_m2_bm_bm_b | 0218074a | ORW(M2, BM0, BM1, B0) | ORW .M2 BM0,BM1,B0
++orw_m2_bm_bm_bm | 8a18074a | ORW(M2, BM0, BM1, BM2) | ORW .M2 BM0,BM1,BM2
++orw_m2x_a_bm_bm | 8e36074a | ORW(M2X, A8, BM3, BM3) | ORW .M2X A8,BM3,BM3
++orw_s1_a_a_a | 14004744 | ORW(S1, A1, A0, A5) | ORW .S1 A1,A0,A5
++orw_s2_b_b_b | 14004746 | ORW(S2, B1, B0, B5) | ORW .S2 B1,B0,B5
++orw_s2_bl_bl_bl | c6180746 | ORW(S2, BL0, BL1, BL1) | ORW .S2 BL0,BL1,BL1
++orw_s2_bl_bl_bm | 0002001d 82180746 | ORW_P(PRED(A0), S2, BL0, BL1, BM0) | [A0] ORW .S2 BL0,BL1,BM0
++orw_s2x_a_bl_b | 06148746 | ORW(S2X, A2, BL1, B1) | ORW .S2X A2,BL1,B1
++orw_s2x_a_bl_bm | 82040746 | ORW(S2X, A0, BL0, BM0) | ORW .S2X A0,BL0,BM0
++packw_l1_al_al_a | 02285c40 | PACKW(L1, AL1, AL2, A0) | PACKW .L1 AL1,AL2,A0
++packw_l1x_b_al_a | 02249c40 | PACKW(L1X, B2, AL2, A0) | PACKW .L1X B2,AL2,A0
++packw_l2_b_bl_bm | 82319c42 | PACKW(L2, B6, BL3, BM0) | PACKW .L2 B6,BL3,BM0
++packw_l2x_a_b_b | 00545c42 | PACKW(L2X, A1, B5, B0) | PACKW .L2X A1,B5,B0
++prot__none | 0002084e | PROT() | PROT
++protclr__none | 0000884e | PROTCLR() | PROTCLR
++ret_b1_none | 00000c1e | RET(B1) | RET .B1
++sabrk_c2_imm_imm | 0031708e | SABRK(C2, 5u, 3u) | SABRK .C2 0x5,0x3
++sabrk_m2_imm_imm | 0031024a | SABRK_M2(M2, 4u, 3u) | SABRK .M2 0x4,0x3
++saclose_c2_imm | 0010304e | SACLOSE(C2, 1u) | SACLOSE .C2 0x1
++saopen_c2_pair_imm | 00009d2e | SAOPEN(C2, CUCR3_CUCR2, 0u) | SAOPEN .C2 CUCR3:CUCR2,0
++sebrk_d2_imm_imm | 02020412 | SEBRK(D2, 4u, 0u) | SEBRK .D2 0x4,0
++sebrk_m2_imm_imm | 0000c20a | SEBRK(M2, 3u, 0u) | SEBRK .M2 0x3,0
++seclose_d2_imm | 02000472 | SECLOSE(D2, 0u) | SECLOSE .D2 0
++seopen_c2_b_imm_pair | 10001d0e | SEOPEN(C2, B0, 0x0u, CUCR5_CUCR4) | SEOPEN .C2 B0,0,CUCR5:CUCR4
++seopen_c2_bm_imm_pair | 18091d0e | SEOPEN(C2, BM4, 0x0u, CUCR7_CUCR6) | SEOPEN .C2 BM4,0,CUCR7:CUCR6
++seopen_c2x_a_imm_pair | 10155d0e | SEOPEN(C2X, A5, 0x1u, CUCR5_CUCR4) | SEOPEN .C2X A5,0x1,CUCR5:CUCR4
++shld_l1_a_imm_a | 3000001d 041051c0 | SHLD_I_P(PRED_NOT(A0), L1, A1, 0x1u, A1) | [!A0] SHLD .L1 A1,0x1,A1
++shld_l1_al_imm_al | c01811c0 | SHLD_I(L1, AL0, 0x1u, AL0) | SHLD .L1 AL0,0x1,AL0
++shld_l1_al_imm_d | 402811c0 | SHLD_I(L1, AL0, 0x2u, D0) | SHLD .L1 AL0,0x2,D0
++shld_l1x_b_imm_d | 404411c0 | SHLD_I(L1X, B0, 0x4u, D0) | SHLD .L1X B0,0x4,D0
++shld_l2_b_b_b | 140050c2 | SHLD(L2, B1, B0, B5) | SHLD .L2 B1,B0,B5
++shld_l2_bl_bl_b | 021810c2 | SHLD(L2, BL0, BL1, B0) | SHLD .L2 BL0,BL1,B0
++shld_l2x_a_bl_b | 020410c2 | SHLD(L2X, A0, BL0, B0) | SHLD .L2X A0,BL0,B0
++shld_l2x_a_imm_bl | c01411c2 | SHLD_I(L2X, A0, 0x1u, BL0) | SHLD .L2X A0,0x1,BL0
++shld_s1_a_a_a | 140050c4 | SHLD(S1, A1, A0, A5) | SHLD .S1 A1,A0,A5
++shld_s1x_b_imm_d | 441411c4 | SHLD_I(S1X, B0, 0x1u, D1) | SHLD .S1X B0,0x1,D1
++shld_s2_b_b_b | 140050c6 | SHLD(S2, B1, B0, B5) | SHLD .S2 B1,B0,B5
++shlw_l1_a_imm_al | c0201180 | SHLW(L1, A0, 0x2u, AL0) | SHLW .L1 A0,0x2,AL0
++shlw_l1_a_imm_d | 40101180 | SHLW(L1, A0, 0x1u, D0) | SHLW .L1 A0,0x1,D0
++shlw_l1_al_imm_a | 00489180 | SHLW(L1, AL2, 0x4u, A0) | SHLW .L1 AL2,0x4,A0
++shlw_l1_al_imm_d | 40181180 | SHLW(L1, AL0, 0x1u, D0) | SHLW .L1 AL0,0x1,D0
++shlw_l1x_b_imm_a | 1c545180 | SHLW(L1X, B1, 0x5u, A7) | SHLW .L1X B1,0x5,A7
++shlw_l1x_b_imm_d | 40141180 | SHLW(L1X, B0, 0x1u, D0) | SHLW .L1X B0,0x1,D0
++shlw_l2_bl_imm_bl | c0189182 | SHLW(L2, BL2, 0x1u, BL0) | SHLW .L2 BL2,0x1,BL0
++shlw_l2x_a_imm_bl | c0851182 | SHLW(L2X, A4, 0x8u, BL0) | SHLW .L2X A4,0x8,BL0
++shlw_s1_a_imm_a | 14001184 | SHLW(S1, A0, 0x0u, A5) | SHLW .S1 A0,0,A5
++shlw_s2_b_imm_b | 14001186 | SHLW(S2, B0, 0x0u, B5) | SHLW .S2 B0,0,B5
++shlw_s2_bl_imm_b | 00181186 | SHLW(S2, BL0, 0x1u, B0) | SHLW .S2 BL0,0x1,B0
++shlw_s2_bl_imm_bl | c0281186 | SHLW(S2, BL0, 0x2u, BL0) | SHLW .S2 BL0,0x2,BL0
++shlw_s2_bl_imm_bm | 80481186 | SHLW(S2, BL0, 0x4u, BM0) | SHLW .S2 BL0,0x4,BM0
++shlw_s2x_a_imm_bl | cc245186 | SHLW(S2X, A1, 0x2u, BL3) | SHLW .S2X A1,0x2,BL3
++shrd_l1_al_imm_a | 044812c0 | SHRD_I(L1, AL0, 0x4u, A1) | SHRD .L1 AL0,0x4,A1
++shrd_l1x_b_imm_d | 460452c0 | SHRD_I(L1X, B1, 0x20u, D1) | SHRD .L1X B1,0x20,D1
++shrd_l2_b_b_b | 140053c2 | SHRD(L2, B1, B0, B5) | SHRD .L2 B1,B0,B5
++shrd_l2x_a_imm_b | 005552c2 | SHRD_I(L2X, A5, 0x5u, B0) | SHRD .L2X A5,0x5,B0
++shrd_s1_a_a_a | 140053c4 | SHRD(S1, A1, A0, A5) | SHRD .S1 A1,A0,A5
++shrd_s2_b_b_b | 140053c6 | SHRD(S2, B1, B0, B5) | SHRD .S2 B1,B0,B5
++shrud_l1_a_a_a | 140056c0 | SHRUD(L1, A1, A0, A5) | SHRUD .L1 A1,A0,A5
++shrud_l1x_b_al_am | 820456c0 | SHRUD(L1X, B1, AL0, AM0) | SHRUD .L1X B1,AL0,AM0
++shrud_l2_b_b_b | 140056c2 | SHRUD(L2, B1, B0, B5) | SHRUD .L2 B1,B0,B5
++shrud_l2_b_imm_b | 0300001d 001017c2 | SHRUD_I_P(PRED_NOT(A0), L2, B0, 0x1u, B0) | [!A0] SHRUD .L2 B0,0x1,B0
++shrud_l2x_a_imm_b | 068697c2 | SHRUD_I(L2X, A10, 0x28u, B1) | SHRUD .L2X A10,0x28,B1
++shrud_s1_a_a_a | 140056c4 | SHRUD(S1, A1, A0, A5) | SHRUD .S1 A1,A0,A5
++shrud_s2_b_b_b | 140056c6 | SHRUD(S2, B1, B0, B5) | SHRUD .S2 B1,B0,B5
++shruw_l1_al_imm_a | 08185780 | SHRUW(L1, AL1, 0x1u, A2) | SHRUW .L1 AL1,0x1,A2
++shruw_l1x_b_imm_a | 00541780 | SHRUW(L1X, B0, 0x5u, A0) | SHRUW .L1X B0,0x5,A0
++shruw_l1x_b_imm_al | c194d780 | SHRUW(L1X, B3, 0x19u, AL0) | SHRUW .L1X B3,0x19,AL0
++shruw_l2_b_imm_bl | c4d05782 | SHRUW(L2, B1, 0xdu, BL1) | SHRUW .L2 B1,0xd,BL1
++shruw_l2_bl_bl_b | 0a69d682 | SHRUW_R(L2, BL7, BL6, B2) | SHRUW .L2 BL7,BL6,B2
++shruw_l2_bl_imm_bl | c5f81782 | SHRUW(L2, BL0, 0x1fu, BL1) | SHRUW .L2 BL0,0x1f,BL1
++shruw_l2x_a_imm_b | 00851782 | SHRUW(L2X, A4, 0x8u, B0) | SHRUW .L2X A4,0x8,B0
++shruw_s1_a_imm_a | 14001784 | SHRUW(S1, A0, 0x0u, A5) | SHRUW .S1 A0,0,A5
++shruw_s1x_b_imm_am | 80155784 | SHRUW(S1X, B5, 0x1u, AM0) | SHRUW .S1X B5,0x1,AM0
++shruw_s2_b_imm_b | 14001786 | SHRUW(S2, B0, 0x0u, B5) | SHRUW .S2 B0,0,B5
++shrw_l1_a_imm_al | c0515280 | SHRW_I(L1, A5, 5, AL0) | SHRW .L1 A5,0x5,AL0
++shrw_l1_al_imm_a | 00181280 | SHRW_I(L1, AL0, 1, A0) | SHRW .L1 AL0,0x1,A0
++shrw_l1x_b_imm_a | 0c641280 | SHRW_I(L1X, B0, 6, A3) | SHRW .L1X B0,0x6,A3
++shrw_l2_b_b_b | 08101382 | SHRW(L2, B0, B1, B2) | SHRW .L2 B0,B1,B2
++shrw_l2_bl_imm_bl | c4581282 | SHRW_I(L2, BL0, 5, BL1) | SHRW .L2 BL0,0x5,BL1
++shrw_l2x_a_imm_b | 04551282 | SHRW_I(L2X, A4, 5, B1) | SHRW .L2X A4,0x5,B1
++shrw_s1_a_imm_a | 14001284 | SHRW_I(S1, A0, 0, A5) | SHRW .S1 A0,0,A5
++shrw_s2_b_imm_b | 14001286 | SHRW_I(S2, B0, 0, B5) | SHRW .S2 B0,0,B5
++shrw_s2_bl_imm_bl | c0181286 | SHRW_I(S2, BL0, 0x1, BL0) | SHRW .S2 BL0,0x1,BL0
++sldd_d1_memd_a | 092f8dec | SLDD(D1, D15, 0x90u, A2) | SLDD .D1 *D15(0x90),A2
++sldd_d2_memd_b | 400f8df4 | SLDD(D2, D15, 0x0u, B0) | SLDD .D2 *D15(0),B0
++sldub_d1_memd_a | 00184f8c | SLDUB(D1, D0, 0x1u, A0) | SLDUB .D1 *D0++(0x1),A0
++sldub_d1_memd_al | c0184f8c | SLDUB(D1, D0, 0x1u, AL0) | SLDUB .D1 *D0++(0x1),AL0
++sldub_d1_memd_am | e0184f8c | SLDUB(D1, D0, 0x1u, AM0) | SLDUB .D1 *D0++(0x1),AM0
++sldub_d1_memd_b | 40184f8c | SLDUB(D1, D0, 0x1u, B0) | SLDUB .D1 *D0++(0x1),B0
++sldub_d1_memd_bl | d0184f8c | SLDUB(D1, D0, 0x1u, BL0) | SLDUB .D1 *D0++(0x1),BL0
++sldub_d1_memd_bm | f0184f8c | SLDUB(D1, D0, 0x1u, BM0) | SLDUB .D1 *D0++(0x1),BM0
++sldub_d1_memd_d | 80184f8c | SLDUB(D1, D0, 0x1u, D0) | SLDUB .D1 *D0++(0x1),D0
++slduw_d1_memd_a | 000f8fcc | SLDUW(D1, D15, 0x0u, A0) | SLDUW .D1 *D15(0),A0
++slduw_d2_memd_b | 400f8fd4 | SLDUW(D2, D15, 0x0u, B0) | SLDUW .D2 *D15(0),B0
++stb_d1_a_mema | 10144710 | STB_PI(D1, A4, A8, 0x1u) | STB .D1 A4,*A8++(0x1)
++stb_d1_d_memd | 88080710 | STB(D1, D2, D0, 0x0u) | STB .D1 D2,*D0(0)
++stb_d1x_b_mema | 41032710 | STB_DR(D1X, B0, A6, D0) | STB .D1X B0,*A6(D0)
++stb_d1x_b_memd | 40080710 | STB(D1X, B0, D0, 0x0u) | STB .D1X B0,*D0(0)
++stb_d2_b_mema | 64134712 | STB_PI(D2, B9, A6, 0x1u) | STB .D2 B9,*A6++(0x1)
++stb_d2_b_memd | 40088712 | STB(D2, B0, D1, 0x0u) | STB .D2 B0,*D1(0)
++stb_d2x_a_mema | 10040712 | STB(D2X, A4, A8, 0x0u) | STB .D2X A4,*A8(0)
++std_d1_a_memd | 1c9f8770 | STD(D1, A7, D15, 0x48u) | STD .D1 A7,*D15(0x48)
++std_d1_d_mema | 80120770 | STD(D1, D0, A4, 0x8u) | STD .D1 D0,*A4(0x8)
++std_d1x_b_mema | 40030770 | STD(D1X, B0, A6, 0x0u) | STD .D1X B0,*A6(0)
++std_d1x_b_memd | 40980770 | STD(D1X, B0, D0, 0x48u) | STD .D1X B0,*D0(0x48)
++std_d2_b_memd | 40088772 | STD(D2, B0, D1, 0x0u) | STD .D2 B0,*D1(0)
++std_d2x_a_memd | fffffdd7 250fd772 | STD_PI(D2X, A9, D15, 0xfffffffffffffdd0ull) | STD .D2X A9,*D15++(-0x230)
++sth_d1_a_memd | 00080730 | STH(D1, A0, D0, 0x0u) | STH .D1 A0,*D0(0)
++sth_d1x_b_memd | 40290730 | STH(D1X, B0, D2, 0x4u) | STH .D1X B0,*D2(0x4)
++sth_d2_b_memd | 40088732 | STH(D2, B0, D1, 0x0u) | STH .D2 B0,*D1(0)
++sth_d2x_a_memd | 20180732 | STH(D2X, A8, D0, 0x2u) | STH .D2X A8,*D0(0x2)
++stkd_d1_imm_mema | 00000037 fc040770 | STKD(D1, 0x1u, A8, 0x0u) | STKD .D1 0x1,*A8(0)
++stkw_d1_imm_mema | 00000017 0000009f fc801750 | STKW(D1, 0x0u, A0, 0x88u) | STKW .D1 0,*A0(0x88)
++stkw_d1_imm_memd | 00000017 fd2f8750 | STKW(D1, 0x0u, D15, 0x48u) | STKW .D1 0,*D15(0x48)
++stkw_d2_imm_memd | 0000003f fc8f8752 | STKW(D2, 0x1u, D15, 0x20u) | STKW .D2 0x1,*D15(0x20)
++stw_d1_a_memd | 2cff8750 | STW(D1, A11, D15, 0x3cu) | STW .D1 A11,*D15(0x3c)
++stw_d1_d_mema | 0000011f 80001750 | STW(D1, D0, A0, 0x100u) | STW .D1 D0,*A0(0x100)
++stw_d1_d_memd | 000000ff 81889750 | STW(D1, D0, D1, 0xf8u) | STW .D1 D0,*D1(0xf8)
++stw_d1x_b_mema | 000000bf 41801750 | STW(D1X, B0, A0, 0xb8u) | STW .D1X B0,*A0(0xb8)
++stw_d1x_b_memd | 416f8750 | STW(D1X, B0, D15, 0x58u) | STW .D1X B0,*D15(0x58)
++stw_d2_b_mema | 40200752 | STW(D2, B0, A0, 0x8u) | STW .D2 B0,*A0(0x8)
++stw_d2_b_memd | 40088752 | STW(D2, B0, D1, 0x0u) | STW .D2 B0,*D1(0)
++stw_d2x_a_memd | 000000b7 18889752 | STW(D2X, A6, D1, 0xa8u) | STW .D2X A6,*D1(0xa8)
++subab_d1_a_a_a | 1400523c | SUBAB(D1, A1, A0, A5) | SUBAB .D1 A1,A0,A5
++subab_d1_a_d_a | 0200123c | SUBAB(D1, A0, D0, A0) | SUBAB .D1 A0,D0,A0
++subab_d2_a_d_d | 4211127c | SUBAB(D2, A4, D1, D0) | SUBAB .D2 A4,D1,D0
++subah_d1_a_a_a | 140052bc | SUBAH(D1, A1, A0, A5) | SUBAH .D1 A1,A0,A5
++subah_d1_a_d_a | 0000201d 060052bc | SUBAH_P(PRED(A0), D1, A1, D0, A1) | [A0] SUBAH .D1 A1,D0,A1
++subah_d2_a_d_d | 420112fc | SUBAH(D2, A4, D0, D0) | SUBAH .D2 A4,D0,D0
++subd_d1_a_a_al | c01018bc | SUBD(D1, A0, A1, AL0) | SUBD .D1 A0,A1,AL0
++subd_d1_a_d_a | 060018bc | SUBD(D1, A0, D0, A1) | SUBD .D1 A0,D0,A1
++subd_d1_d_a_d | 740b58bc | SUBD(D1, D13, A0, D13) | SUBD .D1 D13,A0,D13
++subd_d1_d_d_a | 060918bc | SUBD(D1, D4, D0, A1) | SUBD .D1 D4,D0,A1
++subd_d2_a_a_al | c05118fc | SUBD(D2, A4, A5, AL0) | SUBD .D2 A4,A5,AL0
++subd_l1_a_a_a | 14004ac0 | SUBD(L1, A1, A0, A5) | SUBD .L1 A1,A0,A5
++subd_l2_bl_bl_b | 02084ac2 | SUBD(L2, BL1, BL0, B0) | SUBD .L2 BL1,BL0,B0
++subd_l2_bl_bl_bl | c2180ac2 | SUBD(L2, BL0, BL1, BL0) | SUBD .L2 BL0,BL1,BL0
++subd_l2x_a_bl_b | 02040ac2 | SUBD(L2X, A0, BL0, B0) | SUBD .L2X A0,BL0,B0
++subd_l2x_a_bl_bm | 82040ac2 | SUBD(L2X, A0, BL0, BM0) | SUBD .L2X A0,BL0,BM0
++subd_m1_a_a_a | 140042c8 | SUBD(M1, A1, A0, A5) | SUBD .M1 A1,A0,A5
++subd_m2_b_b_b | 140042ca | SUBD(M2, B1, B0, B5) | SUBD .M2 B1,B0,B5
++subd_s1_a_a_a | 14004ac4 | SUBD(S1, A1, A0, A5) | SUBD .S1 A1,A0,A5
++subd_s2_b_b_b | 14004ac6 | SUBD(S2, B1, B0, B5) | SUBD .S2 B1,B0,B5
++subrd_d1_a_imm_a | 14001bbc | SUBRD(D1, A0, 0x0u, A5) | SUBRD .D1 A0,0,A5
++subrd_d1_a_imm_am | 0000201d 80005bbc | SUBRD_P(PRED(A0), D1, A1, 0x0u, AM0) | [A0] SUBRD .D1 A1,0,AM0
++subrd_d2_a_imm_d | 44011bfc | SUBRD(D2, A4, 0x0u, D1) | SUBRD .D2 A4,0,D1
++subrd_l1_a_imm_a | 09000bc0 | SUBRD(L1, A0, (-16), A2) | SUBRD .L1 A0,-16,A2
++subrd_l2_bl_imm_b | 00080bc2 | SUBRD(L2, BL0, 0x0u, B0) | SUBRD .L2 BL0,0,B0
++subrw_d1_a_imm_a | 14001b3c | SUBRW(D1, A0, 0x0u, A5) | SUBRW .D1 A0,0,A5
++subrw_d1_a_imm_d | 0000003f 42001b3c | SUBRW(D1, A0, 0x20u, D0) | SUBRW .D1 A0,0x20,D0
++subrw_d2_a_imm_d | 4100db7c | SUBRW(D2, A3, (-16), D0) | SUBRW .D2 A3,-16,D0
++subrw_l1_a_imm_a | 14000b80 | SUBRW(L1, A0, 0x0u, A5) | SUBRW .L1 A0,0,A5
++subrw_l1x_b_imm_a | 00040b80 | SUBRW(L1X, B0, 0x0u, A0) | SUBRW .L1X B0,0,A0
++subrw_l2_b_imm_b | 14000b82 | SUBRW(L2, B0, 0x0u, B5) | SUBRW .L2 B0,0,B5
++subrw_l2_bl_imm_bm | 80480b82 | SUBRW(L2, BL0, 0x4u, BM0) | SUBRW .L2 BL0,0x4,BM0
++subrw_l2x_a_imm_b | 20e40b82 | SUBRW(L2X, A0, 0xeu, B8) | SUBRW .L2X A0,0xe,B8
++subrw_m1_a_imm_a | 14000a88 | SUBRW(M1, A0, 0x0u, A5) | SUBRW .M1 A0,0,A5
++subrw_m2_b_imm_b | 14000a8a | SUBRW(M2, B0, 0x0u, B5) | SUBRW .M2 B0,0,B5
++subrw_s1_a_imm_a | 14000b84 | SUBRW(S1, A0, 0x0u, A5) | SUBRW .S1 A0,0,A5
++subrw_s2_b_imm_b | 14000b86 | SUBRW(S2, B0, 0x0u, B5) | SUBRW .S2 B0,0,B5
++subrw_s2_b_imm_bl | 00000037 c2000b86 | SUBRW(S2, B0, 0x20u, BL0) | SUBRW .S2 B0,0x20,BL0
++subrw_s2_bl_imm_bl | 00000037 c2080b86 | SUBRW(S2, BL0, 0x20u, BL0) | SUBRW .S2 BL0,0x20,BL0
++subw_d1_a_a_a | 0810183c | SUBW(D1, A0, A1, A2) | SUBW .D1 A0,A1,A2
++subw_d1_a_a_d | 4402d83c | SUBW(D1, A11, A0, D1) | SUBW .D1 A11,A0,D1
++subw_l1_a_a_a | 14004a80 | SUBW(L1, A1, A0, A5) | SUBW .L1 A1,A0,A5
++subw_l2_b_bl_b | 06000a82 | SUBW(L2, B0, BL0, B1) | SUBW .L2 B0,BL0,B1
++subw_l2_bl_b_b | 04380a82 | SUBW(L2, BL0, B3, B1) | SUBW .L2 BL0,B3,B1
++subw_l2_bl_b_bl | c0080a82 | SUBW(L2, BL0, B0, BL0) | SUBW .L2 BL0,B0,BL0
++subw_l2_bl_bl_b | 02180a82 | SUBW(L2, BL0, BL1, B0) | SUBW .L2 BL0,BL1,B0
++subw_l2_bl_bl_bl | c6180a82 | SUBW(L2, BL0, BL1, BL1) | SUBW .L2 BL0,BL1,BL1
++subw_l2_bl_bl_bm | 82180a82 | SUBW(L2, BL0, BL1, BM0) | SUBW .L2 BL0,BL1,BM0
++subw_l2x_a_b_bl | cc640a82 | SUBW(L2X, A0, B6, BL3) | SUBW .L2X A0,B6,BL3
++subw_l2x_a_bl_b | 02040a82 | SUBW(L2X, A0, BL0, B0) | SUBW .L2X A0,BL0,B0
++subw_m1_a_a_a | 14004288 | SUBW(M1, A1, A0, A5) | SUBW .M1 A1,A0,A5
++subw_m1x_b_am_a | 0205c288 | SUBW(M1X, B7, AM0, A0) | SUBW .M1X B7,AM0,A0
++subw_m2_b_b_b | 1400428a | SUBW(M2, B1, B0, B5) | SUBW .M2 B1,B0,B5
++subw_m2_b_bm_bl | c200028a | SUBW(M2, B0, BM0, BL0) | SUBW .M2 B0,BM0,BL0
++subw_s1_a_a_a | 14004a84 | SUBW(S1, A1, A0, A5) | SUBW .S1 A1,A0,A5
++subw_s2_b_b_b | 14004a86 | SUBW(S2, B1, B0, B5) | SUBW .S2 B1,B0,B5
++subw_s2_b_bl_bl | c2000a86 | SUBW(S2, B0, BL0, BL0) | SUBW .S2 B0,BL0,BL0
++subw_s2x_a_bl_b | 0234ca86 | SUBW(S2X, A3, BL3, B0) | SUBW .S2X A3,BL3,B0
++syscall_b1_imm | 0000981e | SYSCALL(B1, 2u) | SYSCALL .B1 0x2
++syscall_b1_imm_top | 00ffd81e | SYSCALL(B1, 0x3ffu) | SYSCALL .B1 0x3ff
++tick__none | 0000c84e | TICK(0u) | TICK
++unprot__imm | 0012484e | UNPROT(0x1u) | UNPROT  0x1
++vabsb_l1_a_a | 14000020 | VABSB(L1, A0, A5) | VABSB .L1 A0,A5
++vabsb_l2_vb_vb | 10000022 | VABSB(L2, VB0, VB4) | VABSB .L2 VB0,VB4
++vabsb_s2_vb_vbl | c4004026 | VABSB(S2, VB1, VBL1) | VABSB .S2 VB1,VBL1
++vabsh_l1_a_a | 14000060 | VABSH(L1, A0, A5) | VABSH .L1 A0,A5
++vabsh_l2_vb_vb | 14000062 | VABSH(L2, VB0, VB5) | VABSH .L2 VB0,VB5
++vabsh_s1_a_a | 14000064 | VABSH(S1, A0, A5) | VABSH .S1 A0,A5
++vabsh_s2_vb_vb | 14000066 | VABSH(S2, VB0, VB5) | VABSH .S2 VB0,VB5
++vaddsp_c2_vbm_vb_vbl | c408180e | VADDSP(VBM0, VB0, VBL1) | VADDSP .C2 VBM0,VB0,VBL1
++vaddw_c2_vb_vbm_vb | 0a1003ae | VADDW(C2, VB0, VBM1, VB2) | VADDW .C2 VB0,VBM1,VB2
++vaddw_l2_vb_vbl_vb | 0a1001a2 | VADDW(L2, VB0, VBL1, VB2) | VADDW .L2 VB0,VBL1,VB2
++vaddw_m2_vb_vbm_vb | 0a1001aa | VADDW(M2, VB0, VBM1, VB2) | VADDW .M2 VB0,VBM1,VB2
++vaddw_s2_vb_vbl_vb | 0a1001a6 | VADDW(S2, VB0, VBL1, VB2) | VADDW .S2 VB0,VBL1,VB2
++vandw_l1_a_a_a | 140047e0 | VANDW(L1, A1, A0, A5) | VANDW .L1 A1,A0,A5
++vandw_l1_al_a_a | 040807e0 | VANDW(L1, AL0, A0, A1) | VANDW .L1 AL0,A0,A1
++vandw_l1_al_al_a | 021807e0 | VANDW(L1, AL0, AL1, A0) | VANDW .L1 AL0,AL1,A0
++vandw_l2_vb_vb_vb | 140047e2 | VANDW(L2, VB1, VB0, VB5) | VANDW .L2 VB1,VB0,VB5
++vandw_l2_vbl_vb_vbm | 800807e2 | VANDW(L2, VBL0, VB0, VBM0) | VANDW .L2 VBL0,VB0,VBM0
++vandw_l2_vbl_vbl_vb | 021807e2 | VANDW(L2, VBL0, VBL1, VB0) | VANDW .L2 VBL0,VBL1,VB0
++vandw_m1_a_a_a | 140047e8 | VANDW(M1, A1, A0, A5) | VANDW .M1 A1,A0,A5
++vandw_m1x_b_am_a | 0a0447e8 | VANDW(M1X, B1, AM0, A2) | VANDW .M1X B1,AM0,A2
++vandw_s1_al_al_am | 821887e4 | VANDW(S1, AL2, AL1, AM0) | VANDW .S1 AL2,AL1,AM0
++vandw_s2_vb_vb_vb | 081007e6 | VANDW(S2, VB0, VB1, VB2) | VANDW .S2 VB0,VB1,VB2
++vandw_s2_vbl_vbl_vb | 021807e6 | VANDW(S2, VBL0, VBL1, VB0) | VANDW .S2 VBL0,VBL1,VB0
++vbunpkwu_c2_vb_vb | 05f0000e | VBUNPKWU(C2, VB0, VB1) | VBUNPKWU .C2 VB0,VB1
++vcmpltsp_l2_vb_vbl_p | 02402122 | VCMPLTSP(L2, VB0, VBL4, P0) | VCMPLTSP .L2 VB0,VBL4,P0
++vdupb_l2_bl_vb | 00180002 | VDUPB(L2, BL0, VB0) | VDUPB .L2 BL0,VB0
++vdupb_l2x_a_vb | 00140002 | VDUPB(L2, A0, VB0) | VDUPB .L2X A0,VB0
++vdupb_s2_b_vb | 00100006 | VDUPB(S2, B0, VB0) | VDUPB .S2 B0,VB0
++vdupb_s2x_a_vb | 00158006 | VDUPB(S2, A6, VB0) | VDUPB .S2X A6,VB0
++vduph_l2_bl_vb | 00180042 | VDUPH(L2, BL0, VB0) | VDUPH .L2 BL0,VB0
++vdupw_l2_bl_vbl | c8198082 | VDUPW(L2, BL6, VBL2) | VDUPW .L2 BL6,VBL2
++vdupw_s2_b_vbl | c4108086 | VDUPW(S2, B2, VBL1) | VDUPW .S2 B2,VBL1
++vgetub_c2_ctrl_imm_bl | c1405e8e | VGETUB(C2, CUCR1, 0x14u, BL0) | VGETUB .C2 CUCR1,0x14,BL0
++vgetub_c2_ctrl_imm_bm | 81101e8e | VGETUB(C2, CUCR0, 0x11u, BM0) | VGETUB .C2 CUCR0,0x11,BM0
++vgetuh_c2_ctrl_imm_bl | c1405eae | VGETUH(C2, CUCR1, 0x14u, BL0) | VGETUH .C2 CUCR1,0x14,BL0
++vgetuw_c2_ctrl_imm_b | 00101ece | VGETUW(C2, CUCR0, 0x1u, B0) | VGETUW .C2 CUCR0,0x1,B0
++vhlmv_s2_vb_vb_vb | 00003446 | VHLMV(S2, VB0, VB0, VB0) | VHLMV .S2 VB0,VB0,VB0
++vhlmv_s2_vb_vb_vbl | c0003446 | VHLMV(S2, VB0, VB0, VBL0) | VHLMV .S2 VB0,VB0,VBL0
++vhlmv_s2_vb_vb_vbm | 80003446 | VHLMV(S2, VB0, VB0, VBM0) | VHLMV .S2 VB0,VB0,VBM0
++vhpackl_c2_vbm_vbm_vbl | c618286e | VHPACKL(C2, 0, 1, 1) | VHPACKL .C2 VBM0,VBM1,VBL1
++vintsp_l2_vbl_vb | 0e188022 | VINTSP(L2, VBL2, VB3) | VINTSP .L2 VBL2,VB3
++vld16b_d1_memd_vb | 0000003f 4208548c | VLD16B_PI(D1, D0, 0x20u, VB0) | VLD16B .D1 *D0++(0x20),VB0
++vld16h_d1_mema_vbl | d213652c | VLD16H(D1, A6, SA1, VBL0) | VLD16H .D1 *A6(SA1++),VBL0
++vld16h_d1_memd_vbl | d228652c | VLD16H_SA2_PI(D1, D0, SA2, VBL0) | VLD16H .D1 *D0(SA2++),VBL0
++vld2d_d1_memd_vb | 420904ec | VLD2D(D1, D2, 0x0u, VB0) | VLD2D .D1 *D2(0),VB0
++vld32b_d1_a6_sa3pp_vbl | d633650c | VLD32B_SA_PI(D1, A6, SA3, VBL1) | VLD32B .D1 *A6(SA3++),VBL1
++vld32b_d1_a7_sa1pp_vbl | d213e50c | VLD32B_SA1(D1, A7, SA1, VBL0) | VLD32B .D1 *A7(SA1++),VBL0
++vld32b_d1_a7_sa3_vbl | d233a50c | VLD32B_SA(D1, A7, SA3, VBL0) | VLD32B .D1 *A7(SA3),VBL0
++vld32b_d1_mema_vb | 7a34250c | VLD32B_SA(D1, A8, SA3, VB14) | VLD32B .D1 *A8(SA3),VB14
++vld32b_d1_mema_vbl | d213650c | VLD32B_SA1(D1, A6, SA1, VBL0) | VLD32B .D1 *A6(SA1++),VBL0
++vld32b_d1_mema_vbm | f202050c | VLD32B(D1, A4, 0x0u, VBM0) | VLD32B .D1 *A4(0),VBM0
++vld32b_d1_memd_vb | 4208050c | VLD32B(D1, D0, 0x0u, VB0) | VLD32B .D1 *D0(0),VB0
++vld32b_d1_memd_vbl | d228650c | VLD32B_SA2_PI(D1, D0, SA2, VBL0) | VLD32B .D1 *D0(SA2++),VBL0
++vld32b_d1_memd_vbm | f208050c | VLD32B(D1, D0, 0x0u, VBM0) | VLD32B .D1 *D0(0),VBM0
++vld4d_d1_a5_sa1pp_vb | 4212e56c | VLD4D_SA1_PI(D1, A5, SA1, VB0) | VLD4D .D1 *A5(SA1++),VB0
++vld4d_d1_mema_vb | 4212656c | VLD4D_SA1_PI(D1, A4, SA1, VB0) | VLD4D .D1 *A4(SA1++),VB0
++vld4d_d1_mema_vbm | 0000025f f380156c | VLD4D(D1, A0, 0x258u, VBM0) | VLD4D .D1 *A0(0x258),VBM0
++vld4d_d1_memd_vb | 433f856c | VLD4D(D1, D15, 0x98u, VB0) | VLD4D .D1 *D15(0x98),VB0
++vld4d_d1_memd_vbl | d268056c | VLD4D(D1, D0, 0x30u, VBL0) | VLD4D .D1 *D0(0x30),VBL0
++vld4d_d1_memd_vbm | f338056c | VLD4D(D1, D0, 0x98u, VBM0) | VLD4D .D1 *D0(0x98),VBM0
++vld8w_d1_mema_vb | 4212654c | VLD8W_PI(D1, A4, SA1, VB0) | VLD8W .D1 *A4(SA1++),VB0
++vld8w_d1_mema_vbl | 0000201d d210e54c | VLD8W_PI_P(PRED(A0), D1, A1, SA1, VBL0) | [A0] VLD8W .D1 *A1(SA1++),VBL0
++vld8w_d1_memd_vb | 4208054c | VLD8W(D1, D0, 0x0u, VB0) | VLD8W .D1 *D0(0),VB0
++vlddup16h_d1_memd_vb | 000002df 430f99ac | VLDDUP16H(D1, D15, 0x2d0u, VB0) | VLDDUP16H .D1 *D15(0x2d0),VB0
++vlddup16h_d1_memd_vbl | d28f89ac | VLDDUP16H(D1, D15, 0x10u, VBL0) | VLDDUP16H .D1 *D15(0x10),VBL0
++vlddup32b_d1_mema_vb | 7a040a0c | VLDDUP32B(D1, A8, 0x0u, VB14) | VLDDUP32B .D1 *A8(0),VB14
++vlddup32b_d1_memd_vb | 000002df 430f9a0c | VLDDUP32B(D1, D15, 0x2d0u, VB0) | VLDDUP32B .D1 *D15(0x2d0),VB0
++vlddup32b_d2_memd_vbl | d70f8a14 | VLDDUP32B_D2(D1, D15, 0x10u, VBL1) | VLDDUP32B .D2 *D15(0x10),VBL1
++vlddup4d_d1_mema_vbl | d60408ec | VLDDUP4D(D1, A8, 0x0u, VBL1) | VLDDUP4D .D1 *A8(0),VBL1
++vlddup4d_d2_mema_vbl | d20408f4 | VLDDUP4D_D2(D1, A8, 0x0u, VBL0) | VLDDUP4D .D2 *A8(0),VBL0
++vlddup8w_d1_mema_vbl | d202894c | VLDDUP8W(D1, A5, VBL0) | VLDDUP8W .D1 *A5(0),VBL0
++vlddup8w_d2_mema_vbl | d2040954 | VLDDUP8W(D2, A8, VBL0) | VLDDUP8W .D2 *A8(0),VBL0
++vllmv_l2_vb_vb_vb | 0c2074c2 | VLLMV(L2, VB1, VB2, VB3) | VLLMV .L2 VB1,VB2,VB3
++vlmbd1d_l2x_a_vbl | c18400e2 | VLMBD1D(L2X, A0, VBL0) | VLMBD1D .L2X A0,VBL0
++vmaxh_l2_vbl_vbl_vbl | c6085b42 | VMAXH(L2, VBL1, VBL0, VBL1) | VMAXH .L2 VBL1,VBL0,VBL1
++vmaxsp_c2_vbm_vbm_vbm | 8618182e | VMAXSP(VBM0, VBM1, VBM1) | VMAXSP .C2 VBM0,VBM1,VBM1
++vmaxuh_l2_vbl_vbl_vbl | c6085b62 | VMAXUH(L2, VBL1, VBL0, VBL1) | VMAXUH .L2 VBL1,VBL0,VBL1
++vmaxw_l1_a_a_al | c0719b80 | VMAXW(L1, A6, A7, AL0) | VMAXW .L1 A6,A7,AL0
++vmaxw_l2_vbl_vb_vb | 00281b82 | VMAXW(L2, VBL0, VB2, VB0) | VMAXW .L2 VBL0,VB2,VB0
++vmaxw_m1_a_a_a | 14004ea8 | VMAXW(M1, A1, A0, A5) | VMAXW .M1 A1,A0,A5
++vmaxw_m2_vb_vb_vb | 14004eaa | VMAXW(M2, VB1, VB0, VB5) | VMAXW .M2 VB1,VB0,VB5
++vmaxw_s1_a_a_al | c4511b84 | VMAXW(S1, A4, A5, AL1) | VMAXW .S1 A4,A5,AL1
++vmaxw_s2_vb_vb_vbl | c0511b86 | VMAXW(S2, VB4, VB5, VBL0) | VMAXW .S2 VB4,VB5,VBL0
++vminh_l2_vbl_vbl_vb | 02181a42 | VMINH(L2, VBL0, VBL1, VB0) | VMINH .L2 VBL0,VBL1,VB0
++vminsp_c2_vbm_vbm_vb | 021818ae | VMINSP(VBM0, VBM1, VB0) | VMINSP .C2 VBM0,VBM1,VB0
++vminuh_l2_vbl_vbl_vb | 02181a62 | VMINUH(L2, VBL0, VBL1, VB0) | VMINUH .L2 VBL0,VBL1,VB0
++vminw_l1_a_a_a | 14005a80 | VMINW(L1, A1, A0, A5) | VMINW .L1 A1,A0,A5
++vminw_l2_vb_vb_vb | 14005a82 | VMINW(L2, VB1, VB0, VB5) | VMINW .L2 VB1,VB0,VB5
++vminw_l2_vb_vbl_vbl | c6001a82 | VMINW(L2, VB0, VBL0, VBL1) | VMINW .L2 VB0,VBL0,VBL1
++vminw_s1_a_a_a | 14005a84 | VMINW(S1, A1, A0, A5) | VMINW .S1 A1,A0,A5
++vminw_s2_vb_vb_vb | 14005a86 | VMINW(S2, VB1, VB0, VB5) | VMINW .S2 VB1,VB0,VB5
++vmpydd_n2_vb_vbm_vb | 0a103b6a | VMPYDD(N2, VB0, VBM1, VB2) | VMPYDD .N2 VB0,VBM1,VB2
++vmpysp_n2_se_vbm_vbm | 860fbe0a | VMPYSP(N2, SE0PP, VBM0, VBM1) | VMPYSP .N2 SE0++,VBM0,VBM1
++vmpyww_m2_vb_vbm_vb | 0a10190a | VMPYWW(M2, VB0, VBM1, VB2) | VMPYWW .M2 VB0,VBM1,VB2
++vmpyww_n2_vb_vbm_vb | 0a10390a | VMPYWW(N2, VB0, VBM1, VB2) | VMPYWW .N2 VB0,VBM1,VB2
++vmv_c2_se_vb | 010fd02e | VMV(C2, SE1PP, VB0) | VMV .C2 SE1++,VB0
++vmv_c2_se_vbl | c10f902e | VMV(C2, SE0PP, VBL0) | VMV .C2 SE0++,VBL0
++vmv_c2_se_vbm | 890fd02e | VMV(C2, SE1PP, VBM2) | VMV .C2 SE1++,VBM2
++vmv_c2_vb_vb | 0100102e | VMV(C2, VB0, VB0) | VMV .C2 VB0,VB0
++vmv_c2_vb_vbl | c100502e | VMV(C2, VB1, VBL0) | VMV .C2 VB1,VBL0
++vmv_c2_vb_vbm | 8100502e | VMV(C2, VB1, VBM0) | VMV .C2 VB1,VBM0
++vmv_c2_vbm_vb | 0108102e | VMV(C2, VBM0, VB0) | VMV .C2 VBM0,VB0
++vmv_l2_se_vb | 010f8822 | VMV(L2, SE0PP, VB0) | VMV .L2 SE0++,VB0
++vmv_l2_se_vbl | c10fc822 | VMV(L2, SE1PP, VBL0) | VMV .L2 SE1++,VBL0
++vmv_l2_se_vbm | 810fc822 | VMV(L2, SE1PP, VBM0) | VMV .L2 SE1++,VBM0
++vmv_l2_vb_vb | 01000822 | VMV(L2, VB0, VB0) | VMV .L2 VB0,VB0
++vmv_l2_vb_vbl | c1004822 | VMV(L2, VB1, VBL0) | VMV .L2 VB1,VBL0
++vmv_l2_vb_vbm | 81000822 | VMV(L2, VB0, VBM0) | VMV .L2 VB0,VBM0
++vmv_l2_vbl_vb | 05080822 | VMV(L2, VBL0, VB1) | VMV .L2 VBL0,VB1
++vmv_l2_vbl_vbm | 81080822 | VMV(L2, VBL0, VBM0) | VMV .L2 VBL0,VBM0
++vmv_m2_se_vb | 010fc82a | VMV(M2, SE1PP, VB0) | VMV .M2 SE1++,VB0
++vmv_m2_se_vbl | c10fc82a | VMV(M2, SE1PP, VBL0) | VMV .M2 SE1++,VBL0
++vmv_m2_se_vbm | 810fc82a | VMV(M2, SE1PP, VBM0) | VMV .M2 SE1++,VBM0
++vmv_m2_vb_vb | 0100082a | VMV(M2, VB0, VB0) | VMV .M2 VB0,VB0
++vmv_m2_vb_vbl | c100482a | VMV(M2, VB1, VBL0) | VMV .M2 VB1,VBL0
++vmv_m2_vb_vbm | 8100482a | VMV(M2, VB1, VBM0) | VMV .M2 VB1,VBM0
++vmv_m2_vbm_vb | 0108082a | VMV(M2, VBM0, VB0) | VMV .M2 VBM0,VB0
++vmv_m2_vbm_vbm | 8508082a | VMV(M2, VBM0, VBM1) | VMV .M2 VBM0,VBM1
++vmv_s2_se_vb | 010fc826 | VMV(S2, SE1PP, VB0) | VMV .S2 SE1++,VB0
++vmv_s2_se_vbl | c10fc826 | VMV(S2, SE1PP, VBL0) | VMV .S2 SE1++,VBL0
++vmv_s2_se_vbm | 810fc826 | VMV(S2, SE1PP, VBM0) | VMV .S2 SE1++,VBM0
++vmv_s2_vb_vb | 05000826 | VMV(S2, VB0, VB1) | VMV .S2 VB0,VB1
++vmv_s2_vb_vbl | c1004826 | VMV(S2, VB1, VBL0) | VMV .S2 VB1,VBL0
++vmv_s2_vb_vbm | 81004826 | VMV(S2, VB1, VBM0) | VMV .S2 VB1,VBM0
++vmv_s2_vbl_vb | 01080826 | VMV(S2, VBL0, VB0) | VMV .S2 VBL0,VB0
++vmv_s2_vbl_vbm | 81280826 | VMV_P(PRED(A0), S2, VBL0, VBM0) | [A0] VMV .S2 VBL0,VBM0
++vmvk32_l2_imm_vb | 000018a2 | VMVK32(L2, 0x0u, VB0) | VMVK32 .L2 0,VB0
++vmvk32_l2_imm_vbl | c00018a2 | VMVK32(L2, 0x0u, VBL0) | VMVK32 .L2 0,VBL0
++vmvk32_s2_imm_vbl | cc0018a6 | VMVK32(S2, 0x0u, VBL3) | VMVK32 .S2 0,VBL3
++vorw_l1_a_a_a | 14004760 | VORW(L1, A1, A0, A5) | VORW .L1 A1,A0,A5
++vorw_l2_vb_vb_vb | 14004762 | VORW(L2, VB1, VB0, VB5) | VORW .L2 VB1,VB0,VB5
++vorw_l2_vbl_vbl_vbl | c2180762 | VORW(L2, VBL0, VBL1, VBL0) | VORW .L2 VBL0,VBL1,VBL0
++vorw_l2_vbl_vbl_vbm | 82180762 | VORW(L2, VBL0, VBL1, VBM0) | VORW .L2 VBL0,VBL1,VBM0
++vorw_m1_a_a_a | 14004768 | VORW(M1, A1, A0, A5) | VORW .M1 A1,A0,A5
++vorw_m1x_b_am_a | 12048768 | VORW(M1X, B2, AM0, A4) | VORW .M1X B2,AM0,A4
++vorw_m2_vb_vb_vb | 1400476a | VORW(M2, VB1, VB0, VB5) | VORW .M2 VB1,VB0,VB5
++vorw_s1_a_a_a | 14004764 | VORW(S1, A1, A0, A5) | VORW .S1 A1,A0,A5
++vorw_s2_vb_vb_vb | 14004766 | VORW(S2, VB1, VB0, VB5) | VORW .S2 VB1,VB0,VB5
++vorw_s2_vbl_vbl_vbl | c2180766 | VORW(S2, VBL0, VBL1, VBL0) | VORW .S2 VBL0,VBL1,VBL0
++vorw_s2_vbl_vbl_vbm | 82180766 | VORW(S2, VBL0, VBL1, VBM0) | VORW .S2 VBL0,VBL1,VBM0
++vpackl4_s1_al_al_al | ca3969e4 | VPACKL4(S1, AL5, AL3, AL2) | VPACKL4 .S1 AL5,AL3,AL2
++vpackl4_s2_vb_vbl_vb | 0670e9e6 | VPACKL4(S2, VB3, VBL7, VB1) | VPACKL4 .S2 VB3,VBL7,VB1
++vpackp2_s1_al_al_al | c2f9ea64 | VPACKP2(S1, AL7, AL15, AL0) | VPACKP2 .S1 AL7,AL15,AL0
++vpackp2_s1x_b_al_al | cef6aa64 | VPACKP2(S1X, B10, AL15, AL3) | VPACKP2 .S1X B10,AL15,AL3
++vpackp2_s2_vbl_vbl_vb | 0259ea66 | VPACKP2(S2, VBL7, VBL5, VB0) | VPACKP2 .S2 VBL7,VBL5,VB0
++vpackp2_s2x_a_vbl_vb | 26356a66 | VPACKP2(S2X, A5, VBL3, VB9) | VPACKP2 .S2X A5,VBL3,VB9
++vpackw_s2_vb_vbl_vb | 0670dc66 | VPACKW(S2, VB3, VBL7, VB1) | VPACKW .S2 VB3,VBL7,VB1
++vperm_c2_vb_vbm_vb | 26002ace | VPERM(C2, VB0, VBM0, VB9) | VPERM .C2 VB0,VBM0,VB9
++vperm_c2_vb_vbm_vbl | c2106ace | VPERM(C2, VB1, VBM1, VBL0) | VPERM .C2 VB1,VBM1,VBL0
++vperm_c2_vbm_vb_vbl | c0082ace | VPERM(C2, VBM0, VB0, VBL0) | VPERM .C2 VBM0,VB0,VBL0
++vperm_c2_vbm_vbm_vbl | c2182ace | VPERM(C2, VBM0, VBM1, VBL0) | VPERM .C2 VBM0,VBM1,VBL0
++vpermeeb_c2_ctrl_vbm_vb_vb | 00082c0e | VPERMEEB(C2, VBM0, VB0, VB0) | VPERMEEB .C2 CUCR0,VBM0,VB0,VB0
++vpermeeb_c2_ctrl_vbm_vbm_vb | 02286c0e | VPERMEEB(C2, VBM1, VBM2, VB0) | VPERMEEB .C2 CUCR0,VBM1,VBM2,VB0
++vpermeeb_c2_ctrl_vbm_vbm_vbl | c2182c0e | VPERMEEB(C2, VBM0, VBM1, VBL0) | VPERMEEB .C2 CUCR0,VBM0,VBM1,VBL0
++vpermeeh_c2_ctrl_vbm_vbm_vb | 06286f0e | VPERMEEH(C2, 1, 2, 1) | VPERMEEH .C2 CUCR0,VBM1,VBM2,VB1
++vpermhh_c2_ctrl_vbm_vbm_vb | 06087c0e | VPERMHH(C2, 1, 0, 1) | VPERMHH .C2 CUCR0,VBM1,VBM0,VB1
++vpermll_c2_ctrl_vbm_vbm_vb | 0a087d0e | VPERMLL(C2, 1, 0, 2) | VPERMLL .C2 CUCR0,VBM1,VBM0,VB2
++vpermoob_c2_ctrl_vbm_vbm_vb | 02286d0e | VPERMOOB(C2, VBM1, VBM2, VB0) | VPERMOOB .C2 CUCR0,VBM1,VBM2,VB0
++vpermoob_c2_ctrl_vbm_vbm_vbl | c2182d0e | VPERMOOB(C2, VBM0, VBM1, VBL0) | VPERMOOB .C2 CUCR0,VBM0,VBM1,VBL0
++vpermoob_c2_ctrl_vbm_vbm_vbm | 82182d0e | VPERMOOB(C2, VBM0, VBM1, VBM0) | VPERMOOB .C2 CUCR0,VBM0,VBM1,VBM0
++vpermooh_c2_ctrl_vbm_vbm_vb | 02286e0e | VPERMOOH(C2, 1, 2, 0) | VPERMOOH .C2 CUCR0,VBM1,VBM2,VB0
++vputb_c2_b_imm_ctrl | 00c0368e | VPUTB(C2, B0, 0xcu, CUCR0) | VPUTB .C2 B0,0xc,CUCR0
++vputb_c2_bm_imm_ctrl | 0558368e | VPUTB(C2, BM0, 0x15u, CUCR1) | VPUTB .C2 BM0,0x15,CUCR1
++vputb_c2x_a_imm_ctrl | 00c4368e | VPUTB(C2X, A0, 0xcu, CUCR0) | VPUTB .C2X A0,0xc,CUCR0
++vputb_c2x_a_imm_vb | 4476622e | VPUTB(C2X, A9, 0x11u, VB7) | VPUTB .C2X A9,0x11,VB7
++vputd_c2_bm_imm_vb | 040822ee | VPUTD(C2, BM0, 0x1u, VB0) | VPUTD .C2 BM0,0x1,VB0
++vputd_c2x_a_imm_vb | 000422ee | VPUTD(C2X, A0, 0x0u, VB0) | VPUTD .C2X A0,0,VB0
++vputh_c2_b_imm_ctrl | 005036ae | VPUTH(C2, B0, 0x5u, CUCR0) | VPUTH .C2 B0,0x5,CUCR0
++vputh_c2_bm_imm_ctrl | 005836ae | VPUTH(C2, BM0, 0x5u, CUCR0) | VPUTH .C2 BM0,0x5,CUCR0
++vputh_c2x_a_imm_vb | 0084a26e | VPUTH(C2X, A2, 0x0u, VB8) | VPUTH .C2X A2,0,VB8
++vputw_c2_b_imm_ctrl | 001036ce | VPUTW(C2, B0, 0x1u, CUCR0) | VPUTW .C2 B0,0x1,CUCR0
++vputw_c2_bm_imm_ctrl | 006836ce | VPUTW(C2, BM0, 0x6u, CUCR0) | VPUTW .C2 BM0,0x6,CUCR0
++vputw_c2_bm_imm_vb | 0469a2ae | VPUTW(C2, BM6, 0x1u, VB6) | VPUTW .C2 BM6,0x1,VB6
++vputw_c2x_a_imm_ctrl | 001436ce | VPUTW(C2X, A0, 0x1u, CUCR0) | VPUTW .C2X A0,0x1,CUCR0
++vputw_c2x_a_imm_vb | 0c65a2ae | VPUTW(C2X, A6, 0x3u, VB6) | VPUTW .C2X A6,0x3,VB6
++vsel_l2_p_vbl_vb_vb | 2cb89a3a | VSEL(P3, VBL2, VB11, VB11) | VSEL .L2 P3,VBL2,VB11,VB11
++vsel_l2_p_vbl_vbl_vb | 0218023a | VSEL(P0, VBL0, VBL1, VB0) | VSEL .L2 P0,VBL0,VBL1,VB0
++vshlw_l1_a_a_a | 14f010a0 | VSHLW_SCALAR(L1, A0, A15, A5) | VSHLW .L1 A0,A15,A5
++vshlw_l1x_b_al_a | 0646d0a0 | VSHLW_SCALAR(L1X, B11, AL4, A1) | VSHLW .L1X B11,AL4,A1
++vshlw_l2_vb_imm_vbl | d85011a2 | VSHLW_I(L2, VB0, 0x5u, VBL6) | VSHLW .L2 VB0,0x5,VBL6
++vshlw_l2_vb_vbl_vbm | 9e2190a2 | VSHLW_VEC(L2, VB6, VBL2, VBM7) | VSHLW .L2 VB6,VBL2,VBM7
++vshlw_s1_a_a_d | 405110a4 | VSHLW_SCALAR(S1, A4, A5, D0) | VSHLW .S1 A4,A5,D0
++vshlw_s1_al_a_am | 800810a4 | VSHLW_SCALAR(S1, AL0, A0, AM0) | VSHLW .S1 AL0,A0,AM0
++vshrm1b_c2_vb_b_vb | 00102b2e | VSHRM1B(C2, VB0, B1, VB0) | VSHRM1B .C2 VB0,B1,VB0
++vshrm1b_c2_vb_b_vbl | c0102b2e | VSHRM1B(C2, VB0, B1, VBL0) | VSHRM1B .C2 VB0,B1,VBL0
++vshrm1b_c2_vb_b_vbm | 80102b2e | VSHRM1B(C2, VB0, B1, VBM0) | VSHRM1B .C2 VB0,B1,VBM0
++vshrm1b_c2_vb_bm_vb | 02002b2e | VSHRM1B(C2, VB0, BM0, VB0) | VSHRM1B .C2 VB0,BM0,VB0
++vshrm1b_c2_vb_bm_vbl | c2002b2e | VSHRM1B(C2, VB0, BM0, VBL0) | VSHRM1B .C2 VB0,BM0,VBL0
++vshrm1b_c2_vb_bm_vbm | 82002b2e | VSHRM1B(C2, VB0, BM0, VBM0) | VSHRM1B .C2 VB0,BM0,VBM0
++vshrm1b_c2_vbm_b_vb | 00186b2e | VSHRM1B(C2, VBM1, B1, VB0) | VSHRM1B .C2 VBM1,B1,VB0
++vshrm1b_l2_vb_b_vb | 00103f02 | VSHRM1B(L2, VB0, B1, VB0) | VSHRM1B .L2 VB0,B1,VB0
++vshrm1b_l2_vb_b_vbl | c0103f02 | VSHRM1B(L2, VB0, B1, VBL0) | VSHRM1B .L2 VB0,B1,VBL0
++vshrm1b_l2_vb_b_vbm | 80103f02 | VSHRM1B(L2, VB0, B1, VBM0) | VSHRM1B .L2 VB0,B1,VBM0
++vshrm1b_l2_vb_bl_vb | 0a003f02 | VSHRM1B(L2, VB0, BL0, VB2) | VSHRM1B .L2 VB0,BL0,VB2
++vshrm1b_l2_vbl_b_vb | 00183f02 | VSHRM1B(L2, VBL0, B1, VB0) | VSHRM1B .L2 VBL0,B1,VB0
++vshrm1b_l2_vbl_bl_vbl | c2083f02 | VSHRM1B(L2, VBL0, BL0, VBL0) | VSHRM1B .L2 VBL0,BL0,VBL0
++vshrm1b_s2_vb_b_vb | 00103f06 | VSHRM1B(S2, VB0, B1, VB0) | VSHRM1B .S2 VB0,B1,VB0
++vshrm1b_s2_vb_b_vbl | c0103f06 | VSHRM1B(S2, VB0, B1, VBL0) | VSHRM1B .S2 VB0,B1,VBL0
++vshrm1b_s2_vb_b_vbm | 80103f06 | VSHRM1B(S2, VB0, B1, VBM0) | VSHRM1B .S2 VB0,B1,VBM0
++vshrm1b_s2_vb_bl_vb | 02003f06 | VSHRM1B(S2, VB0, BL0, VB0) | VSHRM1B .S2 VB0,BL0,VB0
++vshrm1b_s2_vb_bl_vbl | c6107f06 | VSHRM1B(S2, VB1, BL1, VBL1) | VSHRM1B .S2 VB1,BL1,VBL1
++vshrm1b_s2_vbl_b_vb | 00183f06 | VSHRM1B(S2, VBL0, B1, VB0) | VSHRM1B .S2 VBL0,B1,VB0
++vshrm1b_s2_vbl_bl_vbl | c6083f06 | VSHRM1B(S2, VBL0, BL0, VBL1) | VSHRM1B .S2 VBL0,BL0,VBL1
++vshrm2b_l2_vbl_bl_vbl | c2087f42 | VSHRM2B(L2, VBL1, BL0, VBL0) | VSHRM2B .L2 VBL1,BL0,VBL0
++vshrm2b_s2_vb_bl_vbl | c6107f46 | VSHRM2B(S2, VB1, BL1, VBL1) | VSHRM2B .S2 VB1,BL1,VBL1
++vshrm4b_l2_vbl_bl_vbl | c6183f82 | VSHRM4B(L2, VBL0, BL1, VBL1) | VSHRM4B .L2 VBL0,BL1,VBL1
++vshrm4b_s2_vb_bl_vbl | c6107f86 | VSHRM4B(S2, VB1, BL1, VBL1) | VSHRM4B .S2 VB1,BL1,VBL1
++vshrrd_l2_vb_imm_vb | 05f037e2 | VSHRRD(L2, VB0, 0x1fu, VB1) | VSHRRD .L2 VB0,0x1f,VB1
++vshrrd_s2_vbl_imm_vb | 25f8b7c6 | VSHRRD(S2, VBL2, 0x1fu, VB9) | VSHRRD .S2 VBL2,0x1f,VB9
++vshrrw_l2_vb_vbl_vb | 1e303782 | VSHRRW(L2, VB0, VBL3, VB7) | VSHRRW .L2 VB0,VBL3,VB7
++vshrrw_l2_vbl_imm_vb | 27f8f7a2 | VSHRRW_I(L2, VBL3, 0x3fu, VB9) | VSHRRW .L2 VBL3,0x3f,VB9
++vshrrw_s2_vb_vb_vbl | d0103786 | VSHRRW(S2, VB0, VB1, VBL4) | VSHRRW .S2 VB0,VB1,VBL4
++vshruw_l1_a_a_a | 140056a0 | VSHRUW(L1, A1, A0, A5) | VSHRUW .L1 A1,A0,A5
++vshruw_l1x_b_al_am | 823556a0 | VSHRUW(L1X, B5, AL3, AM0) | VSHRUW .L1X B5,AL3,AM0
++vshruw_l2_vb_vb_vb | 140056a2 | VSHRUW(L2, VB1, VB0, VB5) | VSHRUW .L2 VB1,VB0,VB5
++vshruw_s1_a_a_a | 140056a4 | VSHRUW(S1, A1, A0, A5) | VSHRUW .S1 A1,A0,A5
++vshruw_s2_vb_vb_vb | 140056a6 | VSHRUW(S2, VB1, VB0, VB5) | VSHRUW .S2 VB1,VB0,VB5
++vshrw_l1_a_a_a | 14f013a0 | VSHRW_SCALAR(L1, A0, A15, A5) | VSHRW .L1 A0,A15,A5
++vshrw_l1_al_imm_a | 101812a0 | VSHRW(L1, AL0, 0x1u, A4) | VSHRW .L1 AL0,0x1,A4
++vshrw_l1x_b_a_a | 140413a0 | VSHRW_SCALAR(L1X, B0, A0, A5) | VSHRW .L1X B0,A0,A5
++vshrw_l2_vb_imm_vbl | d1f012a2 | VSHRW(L2, VB0, 0x1fu, VBL4) | VSHRW .L2 VB0,0x1f,VBL4
++vshrw_l2_vb_vb_vb | 1c1013a2 | VSHRW_VEC(L2, VB0, VB1, VB7) | VSHRW .L2 VB0,VB1,VB7
++vshrw_l2x_a_vbl_vb | 026413a2 | VSHRW_VEC(L2X, A0, VBL6, VB0) | VSHRW .L2X A0,VBL6,VB0
++vshrw_s1_a_a_d | 444193a4 | VSHRW_SCALAR(S1, A6, A4, D1) | VSHRW .S1 A6,A4,D1
++vspackuhb_s2_vb_vbl_vb | 0670ee26 | VSPACKUHB(S2, VB3, VBL7, VB1) | VSPACKUHB .S2 VB3,VBL7,VB1
++vspackwh_s2_vb_vbl_vb | 0670ee46 | VSPACKWH(S2, VB3, VBL7, VB1) | VSPACKWH .S2 VB3,VBL7,VB1
++vsptrunc_l2_vbl_vbl | c62840e2 | VSPTRUNC(L2, VBL1, VBL1) | VSPTRUNC .L2 VBL1,VBL1
++vst16h_d2_vb_memd | 42086d32 | VST16H(D2, D0) | VST16H .D2 VB0,*D0(SA0++)
++vst2d_d2_vb_mema | 00000017 43001cf2 | VST2D(D2, VB0, A0, 0x10u) | VST2D .D2 VB0,*A0(0x10)
++vst2d_d2_vb_memd | 42f80cf2 | VST2D(D2, VB0, D0, 0x0u) | VST2D .D2 VB0,*D0(0)
++vst32b_d2_vb_mema | 42006d12 | VST32B_SA(D2, VB0, A0) | VST32B .D2 VB0,*A0(SA0++)
++vst32b_d2_vb_memd | 42086d12 | VST32B_SA(D2, VB0, D0) | VST32B .D2 VB0,*D0(SA0++)
++vst4d_d2_vb_mema | 00000037 42001d72 | VST4D(D2, VB0, A0, 0x20u) | VST4D .D2 VB0,*A0(0x20)
++vst4d_d2_vb_memd | 42f88d72 | VST4D(D2, VB0, D1, 0x0u) | VST4D .D2 VB0,*D1(0)
++vst8w_d2_vb_mema | 4203ed52 | VST8W_SA0PP(D2, VB0, A7) | VST8W .D2 VB0,*A7(SA0++)
++vst8w_d2_vb_memd | 42f80d52 | VST8W(D2, VB0, D0, 0x0u) | VST8W .D2 VB0,*D0(0)
++vstbsvpackl_d2_vb_memd | 42086a92 | VSTBSVPACKL(D2, VB0, D0) | VSTBSVPACKL .D2 VB0,*D0(SA0++)
++vsthsvpackl_d2_vb_memd | 42086ab2 | VSTHSVPACKL(D2, VB0, D0) | VSTHSVPACKL .D2 VB0,*D0(SA0++)
++vstp16b_d2_p_vb_memd | 43080c92 | VSTP16B(D2, PREG0, VB0, D0, 0x0u) | VSTP16B .D2 P0,VB0,*D0(0)
++vstp16h_d2_p_vb_mema | 43020d32 | VSTP16H(D2, PREG0, VB0, A4, 0x0u) | VSTP16H .D2 P0,VB0,*A4(0)
++vstp32b_d2_p_vb_memd | 470f0d12 | VSTP32B(D2, PREG0, VB1, D14, 0x0u) | VSTP32B .D2 P0,VB1,*D14(0)
++vstwsvpackb_d2_vb_memd | 42086a12 | VSTWSVPACKB(D2, VB0, D0) | VSTWSVPACKB .D2 VB0,*D0(SA0++)
++vwunpkdh_c2_vbm_vbl | cc8940ae | VWUNPKDH(C2, VBM5, VBL3) | VWUNPKDH .C2 VBM5,VBL3
++vwunpkdl_c2_vb_vb | 0080c08e | VWUNPKDL(C2, VB3, VB0) | VWUNPKDL .C2 VB3,VB0
++vxorw_l1_a_a_a | 14004720 | VXORW(L1, A1, A0, A5) | VXORW .L1 A1,A0,A5
++vxorw_l1_al_a_am | 3000001d 80180720 | VXORW_P(PRED_NOT(A0), L1, AL0, A1, AM0) | [!A0] VXORW .L1 AL0,A1,AM0
++vxorw_l2_vb_vb_vb | 14004722 | VXORW(L2, VB1, VB0, VB5) | VXORW .L2 VB1,VB0,VB5
++vxorw_s1_a_a_a | 14004724 | VXORW(S1, A1, A0, A5) | VXORW .S1 A1,A0,A5
++vxorw_s1_a_a_al | c0100724 | VXORW(S1, A0, A1, AL0) | VXORW .S1 A0,A1,AL0
++vxorw_s2_vb_vb_vb | 14004726 | VXORW(S2, VB1, VB0, VB5) | VXORW .S2 VB1,VB0,VB5
++vxorw_s2_se0_vbl_vbm | 822f8726 | VXORW(S2, SE0PP, VBL2, VBM0) | VXORW .S2 SE0++,VBL2,VBM0
++vxorw_s2_se1_vbl_vbm | 862fc726 | VXORW(S2, SE1PP, VBL2, VBM1) | VXORW .S2 SE1++,VBL2,VBM1
++xord_l1_a_imm_a | 14002520 | XORD(L1, A0, 0x0u, A5) | XORD .L1 A0,0,A5
++xord_l1x_b_imm_am | 84176520 | XORD(L1X, B13, 0x1u, AM1) | XORD .L1X B13,0x1,AM1
++xord_l2_b_imm_b | 14002522 | XORD(L2, B0, 0x0u, B5) | XORD .L2 B0,0,B5
++xord_l2_bl_imm_bl | c0182522 | XORD(L2, BL0, 0x1u, BL0) | XORD .L2 BL0,0x1,BL0
++xord_l2x_a_imm_bl | c8142522 | XORD(L2X, A0, 0x1u, BL2) | XORD .L2X A0,0x1,BL2
++xord_s1_a_imm_a | 14002524 | XORD(S1, A0, 0x0u, A5) | XORD .S1 A0,0,A5
++xord_s1x_b_imm_am | 80142524 | XORD(S1X, B0, 0x1u, AM0) | XORD .S1X B0,0x1,AM0
++xord_s2_b_imm_b | 14002526 | XORD(S2, B0, 0x0u, B5) | XORD .S2 B0,0,B5
++xord_s2_bl_imm_bl | c0182526 | XORD(S2, BL0, 0x1u, BL0) | XORD .S2 BL0,0x1,BL0
++xord_s2x_a_imm_bl | c4142526 | XORD(S2X, A0, 0x1u, BL1) | XORD .S2X A0,0x1,BL1
++xorw_d1_a_a_a | 140043bc | XORW(D1, A1, A0, A5) | XORW .D1 A1,A0,A5
++xorw_l1_a_a_a | 14004700 | XORW(L1, A1, A0, A5) | XORW .L1 A1,A0,A5
++xorw_l2_b_b_b | 14004702 | XORW(L2, B1, B0, B5) | XORW .L2 B1,B0,B5
++xorw_m1_a_a_a | 14004708 | XORW(M1, A1, A0, A5) | XORW .M1 A1,A0,A5
++xorw_m2_b_b_b | 1400470a | XORW(M2, B1, B0, B5) | XORW .M2 B1,B0,B5
++xorw_m2_bm_imm_bl | ddf8c50a | XORW_I(M2, BM3, (-1), BL7) | XORW .M2 BM3,-1,BL7
++xorw_s1_a_a_a | 14004704 | XORW(S1, A1, A0, A5) | XORW .S1 A1,A0,A5
++xorw_s2_b_b_b | 14004706 | XORW(S2, B1, B0, B5) | XORW .S2 B1,B0,B5
++xorw_s2_b_imm_bl | c0100406 | XORW_I(S2, B0, (1), BL0) | XORW .S2 B0,0x1,BL0
++
++# Part two: forms asm7x will not spell, reached through a c7x.h intrinsic
++# compiled with cl7x (INTRINSIC_SOURCES in generate_encodings.py).
++hwaopen_l2 | 0e086682 | HWAOPEN(L2, VBL1, VBL0, 0x3u, MMA0) | HWAOPEN .L2 VBL1,VBL0,0x3
++saopen_c2_vbm0 | 0038300e | SAOPEN_VBM0(C2, 3u) | SAOPEN .C2 VBM0,0x3
++
++# Part three: composed packets
++# Two to eight instructions on distinct functional units, a share predicated and
++# constant-extended, drawn with a fixed seed and kept where asm7x assembled
++# the packet.
++composed_000 | 0000501d c008192b c1080d6d d0103787 8618182f 14000b81 14007842 | (MPYWW(M2, BM0, B0, BL0, 1u), LDD_P(PRED_NOT(A1), D1, D0, 0x80u, AL0, 1u), VSHRRW(S2, VB0, VB1, VBL4, 1u), VMAXSP(VBM0, VBM1, VBM1, 1u), SUBRW(L1, A0, 0x0u, A5, 1u), CMPEQD(L2, B1, B0, B5)) | MPYWW .M2 BM0,B0,BL0 ; || [!A1] LDD .D1 *D0(0x80),AL0 ; || VSHRRW .S2 VB0,VB1,VBL4 ; || VMAXSP .C2 VBM0,VBM1,VBM1 ; || SUBRW .L1 A0,0,A5 ; || CMPEQD .L2 B1,B0,B5
++composed_001 | 0002001d c2182c0f 10f7592b c1003fbd 444193a5 14004769 0013f901 82180747 00183f02 | (VPERMEEB(C2, VBM0, VBM1, VBL0, 1u), MPYWW(M2X, A13, B15, B4, 1u), MV(D1, A0, AL0, 1u), VSHRW_SCALAR(S1, A6, A4, D1, 1u), VORW(M1, A1, A0, A5, 1u), CMPGTW(L1, A15, A1, A0, 1u), ORW_P(PRED(A0), S2, BL0, BL1, BM0, 1u), VSHRM1B(L2, VBL0, B1, VB0)) | VPERMEEB .C2 CUCR0,VBM0,VBM1,VBL0 ; || MPYWW .M2X A13,B15,B4 ; || MV .D1 A0,AL0 ; || VSHRW .S1 A6,A4,D1 ; || VORW .M1 A1,A0,A5 ; || CMPGTW .L1 A15,A1,A0 ; || [A0] ORW .S2 BL0,BL1,BM0 ; || VSHRM1B .L2 VBL0,B1,VB0
++composed_002 | 0600001d 0080005d c025b903 005836af 0012fb00 | (CMPGTW_P(PRED(A2), L2X, A6, B2, BL0, 1u), VPUTH_P(PRED(A3), C2, BM0, 0x5u, CUCR0, 1u), CMPGTUW(L1, A11, A1, A0)) | [A2] CMPGTW .L2X A6,B2,BL0 ; || [A3] VPUTH .C2 BM0,0x5,CUCR0 ; || CMPGTUW .L1 A11,A1,A0
++composed_003 | 7003001d c1500d0d c405f8c3 c1000807 4218c27d c03804c1 04102884 | (LDB(D1, A0, 0x15u, AL0, 1u), CMPEQD_I(L2X, A7, 0x0u, BL1, 1u), MV_P(PRED_NOT(A0), S2, B0, BL0, 1u), ANDW(D2, D3, D1, D0, 1u), ANDW_I_P(PRED_NOT(A2), L1, AL0, (3), AL0, 1u), NLCINITW(S1, A0, 0x1u, 0x0u)) | LDB .D1 *A0(0x15),AL0 ; || CMPEQD .L2X A7,0,BL1 ; || [!A0] MV .S2 B0,BL0 ; || ANDW .D2 D3,D1,D0 ; || [!A2] ANDW .L1 AL0,0x3,AL0 ; || NLCINITW .S1 A0,0x1,0
++composed_004 | 0c20001d c0c2fb89 82180183 42086ab3 05f0000f 01f0093d 00103f07 00012ec1 01f00384 | (MPYWW(N1, A11, A12, AL0, 1u), ADDW_P(PRED(A5), L2, BL0, BL1, BM0, 1u), VSTHSVPACKL(D2, VB0, D0, 1u), VBUNPKWU(C2, VB0, VB1, 1u), ADDW_I(D1, A0, (-1), A0, 1u), VSHRM1B(S2, VB0, B1, VB0, 1u), CMPGED_I(L1, A4, 0x0u, A0, 1u), ADDW_I_P(PRED(A0), S1, A0, (-1), A0)) | MPYWW .N1 A11,A12,AL0 ; || [A5] ADDW .L2 BL0,BL1,BM0 ; || VSTHSVPACKL .D2 VB0,*D0(SA0++) ; || VBUNPKWU .C2 VB0,VB1 ; || ADDW .D1 A0,-1,A0 ; || VSHRM1B .S2 VB0,B1,VB0 ; || CMPGED .L1 A4,0,A0 ; || [A0] ADDW .S1 A0,-1,A0
++composed_005 | 0c00071d 00b0005d 0018200b 41000809 c03804c1 44011bfd 81004827 020401c3 00102b2e | (HWALDB(N2, VBM0, 1u), MV(M1, A0, D0, 1u), ANDW_I(L1, AL0, (3), AL0, 1u), SUBRD_P(PRED_NOT(A2), D2, A4, 0x0u, D1, 1u), VMV(S2, VB1, VBM0, 1u), ADDD_P(PRED(A5), L2X, A0, BL0, B0, 1u), VSHRM1B_P(PRED_NOT(A4), C2, VB0, B1, VB0)) | HWALDB .N2 VBM0 ; || MV .M1 A0,D0 ; || ANDW .L1 AL0,0x3,AL0 ; || [!A2] SUBRD .D2 A4,0,D1 ; || VMV .S2 VB1,VBM0 ; || [A5] ADDD .L2X A0,BL0,B0 ; || [!A4] VSHRM1B .C2 VB0,B1,VB0
++composed_006 | 000c0a1d 00d0005d 0084a26f 470f0d13 80043881 14004a87 14004765 82180742 | (VPUTH_P(PRED_NOT(A5), C2X, A2, 0x0u, VB8, 1u), VSTP32B_P(PRED(A4), D2, PREG0, VB1, D14, 0x0u, 1u), CMPEQW_I(L1X, B0, 0x0u, AM0, 1u), SUBW_P(PRED(A5), S2, B1, B0, B5, 1u), VORW(S1, A1, A0, A5, 1u), ORW(L2, BL0, BL1, BM0)) | [!A5] VPUTH .C2X A2,0,VB8 ; || [A4] VSTP32B .D2 P0,VB1,*D14(0) ; || CMPEQW .L1X B0,0,AM0 ; || [A5] SUBW .S2 B1,B0,B5 ; || VORW .S1 A1,A0,A5 ; || ORW .L2 BL0,BL1,BM0
++composed_007 | ffffffdf 14000067 140056a5 82f804c2 | (VABSH(S2, VB0, VB5, 1u), VSHRUW(S1, A1, A0, A5, 1u), ANDW_I(L2, BL0, (-49), BM0)) | VABSH .S2 VB0,VB5 ; || VSHRUW .S1 A1,A0,A5 ; || ANDW .L2 BL0,-0x31,BM0
++composed_008 | 0000051d 4380107d 1c001845 124407c7 ddf8c50b c01811c0 | (ADDAB_P(PRED_NOT(A1), D2, A0, SA0PP, D0, 1u), MVKU32(S1, 0x0u, A7, 1u), ANDW(S2X, A0, BL4, B4, 1u), XORW_I(M2, BM3, (-1), BL7, 1u), SHLD_I(L1, AL0, 0x1u, AL0)) | [!A1] ADDAB .D2 A0,SA0++,D0 ; || MVKU32 .S1 0,A7 ; || ANDW .S2X A0,BL4,B4 ; || XORW .M2 BM3,-1,BL7 ; || SHLD .L1 AL0,0x1,AL0
++composed_009 | 0000021d 14005a81 82002b2f 4100db7d 020410c2 | (VMINW(L1, A1, A0, A5, 1u), VSHRM1B(C2, VB0, BM0, VBM0, 1u), SUBRW_P(PRED(A0), D2, A3, (-16), D0, 1u), SHLD(L2X, A0, BL0, B0)) | VMINW .L1 A1,A0,A5 ; || VSHRM1B .C2 VB0,BM0,VBM0 ; || [A0] SUBRW .D2 A3,-16,D0 ; || SHLD .L2X A0,BL0,B0
++composed_010 | 0700005d c6085b63 000000ca | (VMAXUH(L2, VBL1, VBL0, VBL1, 1u), HWARCVS_P(PRED_NOT(A2), M2, 0x0, MMA0, VB0)) | VMAXUH .L2 VBL1,VBL0,VBL1 ; || [!A2] HWARCVS .M2 0,MMA0,VB0
++composed_011 | 080a001d 0180001b 140050c5 0a003f03 14000061 05f0000f 80481187 42086ab3 40080710 | (MASKB_IMM(0x0u, 0, 1u), SHLD(S1, A1, A0, A5, 1u), VSHRM1B_P(PRED(A3), L2, VB0, BL0, VB2, 1u), VABSH(L1, A0, A5, 1u), VBUNPKWU(C2, VB0, VB1, 1u), SHLW_P(PRED(A4), S2, BL0, 0x4u, BM0, 1u), VSTHSVPACKL(D2, VB0, D0, 1u), STB(D1X, B0, D0, 0x0u)) | MASKB .P2 0,P0 ; || SHLD .S1 A1,A0,A5 ; || [A3] VSHRM1B .L2 VB0,BL0,VB2 ; || VABSH .L1 A0,A5 ; || VBUNPKWU .C2 VB0,VB1 ; || [A4] SHLW .S2 BL0,0x4,BM0 ; || VSTHSVPACKL .D2 VB0,*D0(SA0++) ; || STB .D1X B0,*D0(0)
++composed_012 | 0200001d 140053c3 444193a4 | (SHRD_P(PRED(A0), L2, B1, B0, B5, 1u), VSHRW_SCALAR(S1, A6, A4, D1)) | [A0] SHRD .L2 B1,B0,B5 ; || VSHRW .S1 A6,A4,D1
++composed_013 | 00000037 0000083f c2001d83 140047c5 06002e80 | (EXT(L2, B0, 0x20u, 0x20u, BL0, 1u), ANDW(S1, A1, A0, A5, 1u), CMPGEW_I(L1, A0, 0x20u, A1)) | EXT .L2 B0,0x20,0x20,BL0 ; || ANDW .S1 A1,A0,A5 ; || CMPGEW .L1 A0,0x20,A1
++composed_014 | 00000037 c5080803 06002e80 | (MV(L2, BL0, BL1, 1u), CMPGEW_I(L1, A0, 0x20u, A1)) | MV .L2 BL0,BL1 ; || CMPGEW .L1 A0,0x20,A1
++composed_015 | 0a00001d fffffff7 ffffffff 42086ab3 44b401c9 06148747 444193a5 c1003fbd 12ffd8c1 010fd02f 81f00382 | (VSTHSVPACKL(D2, VB0, D0, 1u), ADDD(M1X, B0, A11, D1, 1u), ORW(S2X, A2, BL1, B1, 1u), VSHRW_SCALAR(S1, A6, A4, D1, 1u), MV(D1, A0, AL0, 1u), MVK64(L1, 0xffffffffffffffffull, A4, 1u), VMV(C2, SE1PP, VB0, 1u), ADDW_I_P(PRED(A4), L2, B0, (-1), BM0)) | VSTHSVPACKL .D2 VB0,*D0(SA0++) ; || ADDD .M1X B0,A11,D1 ; || ORW .S2X A2,BL1,B1 ; || VSHRW .S1 A6,A4,D1 ; || MV .D1 A0,AL0 ; || MVK64 .L1 0xffffffffffffffff,A4 ; || VMV .C2 SE1++,VB0 ; || [A4] ADDW .L2 B0,-1,BM0
++composed_016 | 0000003f 01080827 04c58d2d 140413a1 820003c3 01080848 | (VMV(S2, VBL0, VB0, 1u), LDH(D1, A11, 0x18u, A1, 1u), VSHRW_SCALAR(L1X, B0, A0, A5, 1u), ADDD_I(L2, B0, 0x20u, BM0, 1u), MVDLY4(M1, AM0, A0)) | VMV .S2 VBL0,VB0 ; || LDH .D1 *A11(0x18),A1 ; || VSHRW .L1X B0,A0,A5 ; || ADDD .L2 B0,0x20,BM0 ; || MVDLY4 .M1 AM0,A0
++composed_017 | 4000005d 460452c1 64134713 14005929 140047e2 | (SHRD_I(L1X, B1, 0x20u, D1, 1u), STB_PI(D2, B9, A6, 0x1u, 1u), MPYWW_P(PRED(A1), M1, A1, A0, A5, 1u), VANDW(L2, VB1, VB0, VB5)) | SHRD .L1X B1,0x20,D1 ; || STB .D2 B9,*A6++(0x1) ; || [A1] MPYWW .M1 A1,A0,A5 ; || VANDW .L2 VB1,VB0,VB5
++composed_018 | 460452c1 14007847 c10fc822 | (SHRD_I(L1X, B1, 0x20u, D1, 1u), CMPEQD(S2, B1, B0, B5, 1u), VMV(L2, SE1PP, VBL0)) | SHRD .L1X B1,0x20,D1 ; || CMPEQD .S2 B1,B0,B5 ; || VMV .L2 SE1++,VBL0
++composed_019 | 7000001d 000000ff 83f025e3 000801c0 | (ANDD(L2, B0, 0xffu, BM0, 1u), ADDD_P(PRED_NOT(A2), L1, AL0, A0, A0)) | ANDD .L2 B0,0xff,BM0 ; || [!A2] ADDD .L1 AL0,A0,A0
++composed_020 | 00ffffff 040822ef c7f825e2 | (VPUTD(C2, BM0, 0x1u, VB0, 1u), ANDD(L2, BL0, 0xffffffu, BL1)) | VPUTD .C2 BM0,0x1,VB0 ; || ANDD .L2 BL0,0xffffff,BL1
++composed_021 | f9040809 026413a3 04102885 c0201181 82040747 82182d0e | (MV(M1X, B0, AL14, 1u), VSHRW_VEC(L2X, A0, VBL6, VB0, 1u), NLCINITW(S1, A0, 0x1u, 0x0u, 1u), SHLW(L1, A0, 0x2u, AL0, 1u), ORW(S2X, A0, BL0, BM0, 1u), VPERMOOB(C2, VBM0, VBM1, VBM0)) | MV .M1X B0,AL14 ; || VSHRW .L2X A0,VBL6,VB0 ; || NLCINITW .S1 A0,0x1,0 ; || SHLW .L1 A0,0x2,AL0 ; || ORW .S2X A0,BL0,BM0 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBM0
++composed_022 | 0000083f c2001d83 44011bfc | (EXT(L2, B0, 0x20u, 0x20u, BL0, 1u), SUBRD(D2, A4, 0x0u, D1)) | EXT .L2 B0,0x20,0x20,BL0 ; || SUBRD .D2 A4,0,D1
++composed_023 | 0a69d683 06148747 40290730 | (SHRUW_R(L2, BL7, BL6, B2, 1u), ORW(S2X, A2, BL1, B1, 1u), STH(D1X, B0, D2, 0x4u)) | SHRUW .L2 BL7,BL6,B2 ; || ORW .S2X A2,BL1,B1 ; || STH .D1X B0,*D2(0x4)
++composed_024 | 4000005d 02183841 05000803 140041c9 c1003fbc | (CMPEQD(L1, AL0, AL1, A0, 1u), MV(L2, B0, B1, 1u), ADDD_P(PRED(A1), M1, A1, A0, A5, 1u), MV(D1, A0, AL0)) | CMPEQD .L1 AL0,AL1,A0 ; || MV .L2 B0,B1 ; || [A1] ADDD .M1 A1,A0,A5 ; || MV .D1 A0,AL0
++composed_025 | 3500001d 0000003f 80001841 06003b89 820003c2 | (MVKU32_P(PRED_NOT(A0), L1, 0x0u, AM0, 1u), MPYWW(N1, A0, AM0, A1, 1u), ADDD_I_P(PRED_NOT(A1), L2, B0, 0x20u, BM0)) | [!A0] MVKU32 .L1 0,AM0 ; || MPYWW .N1 A0,AM0,A1 ; || [!A1] ADDD .L2 B0,0x20,BM0
++composed_026 | 0600001d 0000083f 420112fd 86043b8b 0200123d 02081d83 140047cb 00536804 | (SUBAH(D2, A4, D0, D0, 1u), MPYWW(N2X, A0, BM0, BM1, 1u), SUBAB(D1, A0, D0, A0, 1u), EXT_P(PRED(A2), L2, BL0, 0x20u, 0x20u, B0, 1u), ANDW(M2, B1, B0, B5, 1u), MVC(S1, A13, RP)) | SUBAH .D2 A4,D0,D0 ; || MPYWW .N2X A0,BM0,BM1 ; || SUBAB .D1 A0,D0,A0 ; || [A2] EXT .L2 BL0,0x20,0x20,B0 ; || ANDW .M2 B1,B0,B5 ; || MVC .S1 A13,RP
++composed_027 | 0009001d fffffff7 ffffffff 12ffd8c1 14006f06 | (MVK64(L1, 0xffffffffffffffffull, A4, 1u), CMPGEW_P(PRED_NOT(A3), S2, B1, B0, B5)) | MVK64 .L1 0xffffffffffffffff,A4 ; || [!A3] CMPGEW .S2 B1,B0,B5
++composed_028 | 2000005d 000000ff 14000065 420112fd 08140189 1d002109 04380a83 14007947 81889751 00040b80 | (VABSH(S1, A0, A5, 1u), SUBAH(D2, A4, D0, D0, 1u), ADDW_P(PRED(A0), M1X, B0, A1, A2, 1u), MVDLY4(N1, A0, A7, 1u), SUBW(L2, BL0, B3, B1, 1u), CMPGTD(S2, B1, B0, B5, 1u), STW(D1, D0, D1, 0xf8u, 1u), SUBRW(L1X, B0, 0x0u, A0)) | VABSH .S1 A0,A5 ; || SUBAH .D2 A4,D0,D0 ; || [A0] ADDW .M1X B0,A1,A2 ; || MVDLY4 .N1 A0,A7 ; || SUBW .L2 BL0,B3,B1 ; || CMPGTD .S2 B1,B0,B5 ; || STW .D1 D0,*D1(0xf8) ; || SUBRW .L1X B0,0,A0
++composed_029 | 0000601d 1400428b 14007943 40008f4d 42086d33 0a0447e8 | (SUBW(M2, B1, B0, B5, 1u), CMPGTD(L2, B1, B0, B5, 1u), LDUW_P(PRED(A2), D1, A1, 0x0u, B0, 1u), VST16H(D2, D0, 1u), VANDW(M1X, B1, AM0, A2)) | SUBW .M2 B1,B0,B5 ; || CMPGTD .L2 B1,B0,B5 ; || [A2] LDUW .D1 *A1(0),B0 ; || VST16H .D2 VB0,*D0(SA0++) ; || VANDW .M1X B1,AM0,A2
++composed_030 | c1004823 41000800 | (VMV(L2, VB1, VBL0, 1u), MV(L1, A0, D0)) | VMV .L2 VB1,VBL0 ; || MV .L1 A0,D0
++composed_031 | 01083fbd 140025e0 | (MV(D1, D0, A0, 1u), ANDD(L1, A0, 0x0u, A5)) | MV .D1 D0,A0 ; || ANDD .L1 A0,0,A5
++composed_032 | 8000005d 000000ff 8618182f 00d27841 14002525 01083fbd 02040189 c3f004c2 | (VMAXSP(VBM0, VBM1, VBM1, 1u), CMPEQD(L1, A9, A13, A0, 1u), XORD(S1, A0, 0x0u, A5, 1u), MV(D1, D0, A0, 1u), ADDW_P(PRED(A3), M1X, B0, AM0, A0, 1u), ANDW_I(L2, B0, 0xffu, BL0)) | VMAXSP .C2 VBM0,VBM1,VBM1 ; || CMPEQD .L1 A9,A13,A0 ; || XORD .S1 A0,0,A5 ; || MV .D1 D0,A0 ; || [A3] ADDW .M1X B0,AM0,A0 ; || ANDW .L2 B0,0xff,BL0
++composed_033 | 0000061d fffffff7 00ffffff 02b009fd 86003b8b 00a00007 e0100d4d 1d000805 c7f825e2 | (ADDD_I_P(PRED(A2), D2, A0, (-21), A0, 1u), MPYWW(N2, B0, BM0, BM1, 1u), MASKB_S(S2, B0, 0, 1u), LDW(D1, A0, 0x4u, AM0, 1u), MV(S1, A0, A7, 1u), ANDD(L2, BL0, 0xffffffu, BL1)) | [A2] ADDD .D2 A0,-0x15,A0 ; || MPYWW .N2 B0,BM0,BM1 ; || MASKB .S2 B0,P0 ; || LDW .D1 *A0(0x4),AM0 ; || MV .S1 A0,A7 ; || ANDD .L2 BL0,0xffffff,BL1
++composed_034 | 0000705d 01040807 06003b89 30d82805 14007842 | (MV(S2X, A0, B0, 1u), MPYWW_P(PRED_NOT(A2), N1, A0, AM0, A1, 1u), MVC(S1, AL0, ECR525, 1u), CMPEQD(L2, B1, B0, B5)) | MV .S2X A0,B0 ; || [!A2] MPYWW .N1 A0,AM0,A1 ; || MVC .S1 AL0,ECR525 ; || CMPEQD .L2 B1,B0,B5
++composed_035 | 00b0005d 0469a2af 04143945 0158093d c2000e0b 81004827 4218c27c | (VPUTW_P(PRED_NOT(A4), C2, BM6, 0x1u, VB6, 1u), CMPGTD(S1X, B0, A1, A1, 1u), ADDW_I(D1, D0, (-11), A0, 1u), MPYHW(M2, B0, BM0, BL0, 1u), VMV(S2, VB1, VBM0, 1u), ANDW(D2, D3, D1, D0)) | [!A4] VPUTW .C2 BM6,0x1,VB6 ; || CMPGTD .S1X B0,A1,A1 ; || ADDW .D1 D0,-11,A0 ; || MPYHW .M2 B0,BM0,BL0 ; || VMV .S2 VB1,VBM0 ; || ANDW .D2 D3,D1,D0
++composed_036 | 00000c1d 0480001b c6180a83 0010304f cef6aa65 e51f2d35 0670e9e7 140025e0 | (MV(P2, P0, P1, 1u), SUBW(L2, BL0, BL1, BL1, 1u), SACLOSE(C2, 1u, 1u), VPACKP2(S1X, B10, AL15, AL3, 1u), LDH_R_P(PRED(A5), D2, D14, D1, AM1, 1u), VPACKL4(S2, VB3, VBL7, VB1, 1u), ANDD(L1, A0, 0x0u, A5)) | MV .P2 P0,P1 ; || SUBW .L2 BL0,BL1,BL1 ; || SACLOSE .C2 0x1 ; || VPACKP2 .S1X B10,AL15,AL3 ; || [A5] LDH .D2 *D14(D1),AM1 ; || VPACKL4 .S2 VB3,VBL7,VB1 ; || ANDD .L1 A0,0,A5
++composed_037 | 0a00001d 01f438c5 42180e09 c6180183 46342b41 01080827 d4194f0c | (CMPEQD_I(S1X, B0, (-1), A0, 1u), MPYHW(M1, AM0, AM1, D0, 1u), ADDW_P(PRED(A4), L2, BL0, BL1, BL1, 1u), DIVW(L1X, B0, AL3, D1, 1u), VMV(S2, VBL0, VB0, 1u), LDUB_POST(D1, D2, 0x1u, BL1)) | CMPEQD .S1X B0,-1,A0 ; || MPYHW .M1 AM0,AM1,D0 ; || [A4] ADDW .L2 BL0,BL1,BL1 ; || DIVW .L1X B0,AL3,D1 ; || VMV .S2 VBL0,VB0 ; || LDUB .D1 *D2++(0x1),BL1
++composed_038 | 0900001d 0000fff7 0000ffff 0000001b 41b40381 c0100725 03f804c7 03f804c2 | (MASKB_PSA(0x0u, 0, 1u), ADDW_I(L1X, B0, (-5), D0, 1u), VXORW(S1, A0, A1, AL0, 1u), ANDW_I(S2, BL0, 0xffffu, B0, 1u), ANDW_I_P(PRED_NOT(A3), L2, BL0, 0xffffu, B0)) | MASKB .P2 PSA0,P0 ; || ADDW .L1X B0,-5,D0 ; || VXORW .S1 A0,A1,AL0 ; || ANDW .S2 BL0,0xffff,B0 ; || [!A3] ANDW .L2 BL0,0xffff,B0
++composed_039 | 0010304f 14004288 | (SACLOSE(C2, 1u, 1u), SUBW(M1, A1, A0, A5)) | SACLOSE .C2 0x1 ; || SUBW .M1 A1,A0,A5
++composed_040 | 40088733 02285c41 40e1103d 02181a62 | (STH(D2, B0, D1, 0x0u, 1u), PACKW(L1, AL1, AL2, A0, 1u), ADDAB(D1, A4, A14, D0, 1u), VMINUH(L2, VBL0, VBL1, VB0)) | STH .D2 B0,*D1(0) ; || PACKW .L1 AL1,AL2,A0 ; || ADDAB .D1 A4,A14,D0 ; || VMINUH .L2 VBL0,VBL1,VB0
++composed_041 | 00c0001d 42382b41 e0100d4d 0007b984 | (DIVW(L1, AL0, AL3, D0, 1u), LDW(D1, A0, 0x4u, AM0, 1u), CMPGTW_I_P(PRED(A5), S1X, B14, 0x0u, A0)) | DIVW .L1 AL0,AL3,D0 ; || LDW .D1 *A0(0x4),AM0 ; || [A5] CMPGTW .S1X B14,0,A0
++composed_042 | 1c545181 41003fbd 42f80cf3 c00018a2 | (SHLW(L1X, B1, 0x5u, A7, 1u), MV(D1, A0, D0, 1u), VST2D(D2, VB0, D0, 0x0u, 1u), VMVK32(L2, 0x0u, VBL0)) | SHLW .L1X B1,0x5,A7 ; || MV .D1 A0,D0 ; || VST2D .D2 VB0,*D0(0) ; || VMVK32 .L2 0,VBL0
++composed_043 | 00000037 c2080b87 ca3969e4 | (SUBRW(S2, BL0, 0x20u, BL0, 1u), VPACKL4(S1, AL5, AL3, AL2)) | SUBRW .S2 BL0,0x20,BL0 ; || VPACKL4 .S1 AL5,AL3,AL2
++composed_044 | 00000c5d 890fd02f 20180733 c0103f07 0018200b c8198083 40b0483c | (VMV(C2, SE1PP, VBM2, 1u), STH(D2X, A8, D0, 0x2u, 1u), VSHRM1B(S2, VB0, B1, VBL0, 1u), HWALDB_P(PRED(A5), N2, VBM0, 1u), VDUPW(L2, BL6, VBL2, 1u), ADDW(D1, A1, A11, D0)) | VMV .C2 SE1++,VBM2 ; || STH .D2X A8,*D0(0x2) ; || VSHRM1B .S2 VB0,B1,VBL0 ; || [A5] HWALDB .N2 VBM0 ; || VDUPW .L2 BL6,VBL2 ; || ADDW .D1 A1,A11,D0
++composed_045 | 0070001d 0005001f 44b401c9 81f8093d 00082f85 c05118fd c2182d0f 06003907 140413a1 c2100ce2 | (ADDD(M1X, B0, A11, D1, 1u), ADDW_I(D1, D0, (-1), AM0, 1u), CMPGEW_I_P(PRED_NOT(A2), S1, AL0, 0x0u, A0, 1u), SUBD(D2, A4, A5, AL0, 1u), VPERMOOB(C2, VBM0, VBM1, VBL0, 1u), CMPGTW(S2, B0, BL0, B1, 1u), VSHRW_SCALAR(L1X, B0, A0, A5, 1u), EXTV_VB(L2, 0u, 0x1u, 0x0u, 0x28u, 0u, 12u)) | ADDD .M1X B0,A11,D1 ; || ADDW .D1 D0,-1,AM0 ; || [!A2] CMPGEW .S1 AL0,0,A0 ; || SUBD .D2 A4,A5,AL0 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBL0 ; || CMPGTW .S2 B0,BL0,B1 ; || VSHRW .L1X B0,A0,A5 ; || EXTV .L2 VB0,0x1,0,0x28,BL0
++composed_046 | 0b00001d 80480b83 00101ecf d28f89ac | (SUBRW_P(PRED_NOT(A4), L2, BL0, 0x4u, BM0, 1u), VGETUW(C2, CUCR0, 0x1u, B0, 1u), VLDDUP16H(D1, D15, 0x10u, VBL0)) | [!A4] SUBRW .L2 BL0,0x4,BM0 ; || VGETUW .C2 CUCR0,0x1,B0 ; || VLDDUP16H .D1 *D15(0x10),VBL0
++composed_047 | 0800005d 800000cb 14006f07 14005a85 81f8093d 41000809 810fc823 05003ffd 00043980 | (HWARCVS_P(PRED(A3), M2, 0x0, MMA0, VBM0, 1u), CMPGEW(S2, B1, B0, B5, 1u), VMINW(S1, A1, A0, A5, 1u), ADDW_I(D1, D0, (-1), AM0, 1u), MV(M1, A0, D0, 1u), VMV(L2, SE1PP, VBM0, 1u), MV(D2, A0, A1, 1u), CMPGTW_I(L1X, B0, 0x0u, A0)) | [A3] HWARCVS .M2 0,MMA0,VBM0 ; || CMPGEW .S2 B1,B0,B5 ; || VMINW .S1 A1,A0,A5 ; || ADDW .D1 D0,-1,AM0 ; || MV .M1 A0,D0 ; || VMV .L2 SE1++,VBM0 ; || MV .D2 A0,A1 ; || CMPGTW .L1X B0,0,A0
++composed_048 | 14006d05 03ffa643 8616818b 4211127d 80184f8d c0719b81 c0100406 | (CMPGEUW(S1, A1, A0, A5, 1u), HWALDBC_SE(L2, 1u), ADDW(M2X, A10, BM1, BM1, 1u), SUBAB(D2, A4, D1, D0, 1u), SLDUB(D1, D0, 0x1u, D0, 1u), VMAXW(L1, A6, A7, AL0, 1u), XORW_I(S2, B0, (1), BL0)) | CMPGEUW .S1 A1,A0,A5 ; || HWALDBC .L2 SE0++,SE1++ ; || ADDW .M2X A10,BM1,BM1 ; || SUBAB .D2 A4,D1,D0 ; || SLDUB .D1 *D0++(0x1),D0 ; || VMAXW .L1 A6,A7,AL0 ; || XORW .S2 B0,0x1,BL0
++composed_049 | 0c00201d 81007fbd 0208fb45 c2000e0b 820401c2 | (MV_P(PRED(A0), D1, A1, AM0, 1u), CMPGTUD(S1, AL3, AL0, A0, 1u), MPYHW(M2, B0, BM0, BL0, 1u), ADDD_P(PRED(A5), L2X, A0, BL0, BM0)) | [A0] MV .D1 A1,AM0 ; || CMPGTUD .S1 AL3,AL0,A0 ; || MPYHW .M2 B0,BM0,BL0 ; || [A5] ADDD .L2X A0,BL0,BM0
++composed_050 | 0000083f c1d8093d 29040801 02081d83 14007946 | (ADDW_I(D1, D0, (-3), AL0, 1u), MV(L1X, B0, A10, 1u), EXT(L2, BL0, 0x20u, 0x20u, B0, 1u), CMPGTD(S2, B1, B0, B5)) | ADDW .D1 D0,-3,AL0 ; || MV .L1X B0,A10 ; || EXT .L2 BL0,0x20,0x20,B0 ; || CMPGTD .S2 B1,B0,B5
++composed_051 | 14000065 c008192b d60408ed 40088713 02007941 80481187 00001882 | (VABSH(S1, A0, A5, 1u), MPYWW(M2, BM0, B0, BL0, 1u), VLDDUP4D(D1, A8, 0x0u, VBL1, 1u), STB(D2, B0, D1, 0x0u, 1u), CMPGTD(L1, A1, AL0, A0, 1u), SHLW(S2, BL0, 0x4u, BM0, 1u), MVK32(L2, 0x0ll, B0)) | VABSH .S1 A0,A5 ; || MPYWW .M2 BM0,B0,BL0 ; || VLDDUP4D .D1 *A8(0),VBL1 ; || STB .D2 B0,*D1(0) ; || CMPGTD .L1 A1,AL0,A0 ; || SHLW .S2 BL0,0x4,BM0 ; || MVK32 .L2 0,B0
++composed_052 | 1c9f8671 02183b89 001003c0 | (STD_P(PRED(A1), D1, A7, D15, 0x48u, 1u), MPYWW(N1, AM0, AM1, A0, 1u), ADDD_I(L1, A0, 0x1u, A0)) | [A1] STD .D1 A7,*D15(0x48) ; || MPYWW .N1 AM0,AM1,A0 ; || ADDD .L1 A0,0x1,A0
++composed_053 | 14004721 03ffa643 0a103b6a | (VXORW(L1, A1, A0, A5, 1u), HWALDBC_SE(L2, 1u), VMPYDD(N2, VB0, VBM1, VB2)) | VXORW .L1 A1,A0,A5 ; || HWALDBC .L2 SE0++,SE1++ ; || VMPYDD .N2 VB0,VBM1,VB2
++composed_054 | 0000d01d c4004027 c2040743 40380d4c | (VABSB(S2, VB1, VBL1, 1u), ORW(L2X, A0, BL0, BL0, 1u), LDW_P(PRED_NOT(A5), D1, D0, 0xcu, B0)) | VABSB .S2 VB1,VBL1 ; || ORW .L2X A0,BL0,BL0 ; || [!A5] LDW .D1 *D0(0xc),B0
++composed_055 | 700020c9 00001840 | (HWAXFERB(N1, CMAT, 0, 1, 1u), MVKU32(L1, 0x0u, A0)) | HWAXFERB .N1 CMAT,MMA_ANY,PSA0++ ; || MVKU32 .L1 0,A0
++composed_056 | a00b001d 3000005d 00000037 05e805c9 5d083ffd 14004701 c2000e0b 14002523 c2080b87 01080885 0103bfbc | (ANDW_I_P(PRED_NOT(A0), M1, AM0, (-2), A1, 1u), MV(D2, D0, D7, 1u), XORW_P(PRED(A4), L1, A1, A0, A5, 1u), MPYHW(M2, B0, BM0, BL0, 1u), XORD(L2, B0, 0x0u, B5, 1u), SUBRW_P(PRED_NOT(A4), S2, BL0, 0x20u, BL0, 1u), MVDLY3(S1, AL0, A0, 1u), MV(D1, A14, A0)) | [!A0] ANDW .M1 AM0,-2,A1 ; || MV .D2 D0,D7 ; || [A4] XORW .L1 A1,A0,A5 ; || MPYHW .M2 B0,BM0,BL0 ; || XORD .L2 B0,0,B5 ; || [!A4] SUBRW .S2 BL0,0x20,BL0 ; || MVDLY3 .S1 AL0,A0 ; || MV .D1 A14,A0
++composed_057 | b5e00061 44011bfc | (HWAXFERH(L1, CMAT, 1, 1, 1u), SUBRD(D2, A4, 0x0u, D1)) | HWAXFERH .L1 CMAT,MMA_ANY,PSA1++ ; || SUBRD .D2 A4,0,D1
++composed_058 | 0000055d 06003b8b d0000f0d 14000b81 01040805 1d0008c2 | (MPYWW_P(PRED_NOT(A1), N2, B0, BM0, B1, 1u), LDUB(D1, A0, 0x0u, BL0, 1u), SUBRW(L1, A0, 0x0u, A5, 1u), MV(S1X, B0, A0, 1u), MVDLY4(L2, B0, B7)) | [!A1] MPYWW .N2 B0,BM0,B1 ; || LDUB .D1 *A0(0),BL0 ; || SUBRW .L1 A0,0,A5 ; || MV .S1X B0,A0 ; || MVDLY4 .L2 B0,B7
++composed_059 | 0000201d 00186b2f 481889fd 80005bbd 140050c3 40005840 | (VSHRM1B(C2, VBM1, B1, VB0, 1u), ADDD_I(D2, D2, 0x1u, D2, 1u), SUBRD_P(PRED(A0), D1, A1, 0x0u, AM0, 1u), SHLD(L2, B1, B0, B5, 1u), MVKU32(L1, 0x1u, D0)) | VSHRM1B .C2 VBM1,B1,VB0 ; || ADDD .D2 D2,0x1,D2 ; || [A0] SUBRD .D1 A1,0,AM0 ; || SHLD .L2 B1,B0,B5 ; || MVKU32 .L1 0x1,D0
++composed_060 | 0000001b 860fbe0b c01804c3 04102885 14004707 0010107d 04377941 d60487ca | (MASKB_PSA(0x0u, 0, 1u), VMPYSP(N2, SE0PP, VBM0, VBM1, 1u), ANDW_I(L2, BL0, 0x1u, BL0, 1u), NLCINITW(S1, A0, 0x1u, 0x0u, 1u), XORW(S2, B1, B0, B5, 1u), ADDAB(D2, A0, A1, A0, 1u), CMPGTD(L1X, B13, A3, A1, 1u), ANDW(M2X, A2, BM0, BL5)) | MASKB .P2 PSA0,P0 ; || VMPYSP .N2 SE0++,VBM0,VBM1 ; || ANDW .L2 BL0,0x1,BL0 ; || NLCINITW .S1 A0,0x1,0 ; || XORW .S2 B1,B0,B5 ; || ADDAB .D2 A0,A1,A0 ; || CMPGTD .L1X B13,A3,A1 ; || ANDW .M2X A2,BM0,BL5
++composed_061 | 40103b89 c0182523 021807e1 80003447 8100502e | (MPYWW(N1, A0, A1, D0, 1u), XORD(L2, BL0, 0x1u, BL0, 1u), VANDW(L1, AL0, AL1, A0, 1u), VHLMV(S2, VB0, VB0, VBM0, 1u), VMV(C2, VB1, VBM0)) | MPYWW .N1 A0,A1,D0 ; || XORD .L2 BL0,0x1,BL0 ; || VANDW .L1 AL0,AL1,A0 ; || VHLMV .S2 VB0,VB0,VBM0 ; || VMV .C2 VB1,VBM0
++composed_062 | 0300005d 42003b89 14004761 0007b985 c0851183 0218074a | (MPYWW(N1, A0, AM0, D0, 1u), VORW(L1, A1, A0, A5, 1u), CMPGTW_I(S1X, B14, 0x0u, A0, 1u), SHLW(L2X, A4, 0x8u, BL0, 1u), ORW_P(PRED_NOT(A0), M2, BM0, BM1, B0)) | MPYWW .N1 A0,AM0,D0 ; || VORW .L1 A1,A0,A5 ; || CMPGTW .S1X B14,0,A0 ; || SHLW .L2X A4,0x8,BL0 ; || [!A0] ORW .M2 BM0,BM1,B0
++composed_063 | 1400418b 80103886 | (ADDW(M2, B1, B0, B5, 1u), CMPEQW_I(S2, B0, 0x1u, BM0)) | ADDW .M2 B1,B0,B5 ; || CMPEQW .S2 B0,0x1,BM0
++composed_064 | 80000b1d 04083845 400f8d35 001003c1 000801c8 | (CMPEQD(S1, AL0, A0, A1, 1u), LDH_P(PRED_NOT(A4), D2, D15, 0x0u, B0, 1u), ADDD_I_P(PRED(A3), L1, A0, 0x1u, A0, 1u), ADDD(M1, AM0, A0, A0)) | CMPEQD .S1 AL0,A0,A1 ; || [!A4] LDH .D2 *D15(0),B0 ; || [A3] ADDD .L1 A0,0x1,A0 ; || ADDD .M1 AM0,A0,A0
++composed_065 | 00000b1d 00000017 85f58381 c1500d0d 0a1003af 02f12f45 01080849 140050c3 0203f07c | (ADDW_I(L1X, B6, (-1), AM1, 1u), LDB(D1, A0, 0x15u, AL0, 1u), VADDW(C2, VB0, VBM1, VB2, 1u), CMPGED(S1, A4, AL15, A0, 1u), MVDLY4(M1, AM0, A0, 1u), SHLD(L2, B1, B0, B5, 1u), ADDKPC_P(PRED_NOT(A4), D2, 0x0u, A0)) | ADDW .L1X B6,-1,AM1 ; || LDB .D1 *A0(0x15),AL0 ; || VADDW .C2 VB0,VBM1,VB2 ; || CMPGED .S1 A4,AL15,A0 ; || MVDLY4 .M1 AM0,A0 ; || SHLD .L2 B1,B0,B5 ; || [!A4] ADDKPC .D2 0,A0
++composed_066 | 01f00065 060018bd 00110009 85f58381 c2003b8b 00101ece | (HWAOPXFER(S1, 1u), SUBD(D1, A0, D0, A1, 1u), HWAOPXFER_A(M1, SA0, 1u), ADDW_I(L1X, B6, (-1), AM1, 1u), MPYWW(N2, B0, BM0, BL0, 1u), VGETUW(C2, CUCR0, 0x1u, B0)) | HWAOPXFER .S1 MMA_ANY ; || SUBD .D1 A0,D0,A1 ; || HWAOPXFER .M1 SA0,MMA_ANY ; || ADDW .L1X B6,-1,AM1 ; || MPYWW .N2 B0,BM0,BL0 ; || VGETUW .C2 CUCR0,0x1,B0
++composed_067 | 0002001d ffffff97 14007bab f110ad15 80478385 00001841 cc8940af c60804c7 40080f0d 060847c2 | (MPYDD(N2, B1, B0, B5, 1u), LDB_R(D2, A1, D1, BM0, 1u), ADDW_I(S1X, B14, 0x4u, AM0, 1u), MVKU32(L1, 0x0u, A0, 1u), VWUNPKDH(C2, VBM5, VBL3, 1u), ANDW_I_P(PRED(A0), S2, BL0, (-128), BL1, 1u), LDUB(D1, D0, 0x0u, B0, 1u), ANDW(L2, BL1, BL0, B1)) | MPYDD .N2 B1,B0,B5 ; || LDB .D2 *A1(D1),BM0 ; || ADDW .S1X B14,0x4,AM0 ; || MVKU32 .L1 0,A0 ; || VWUNPKDH .C2 VBM5,VBL3 ; || [A0] ANDW .S2 BL0,-0x80,BL1 ; || LDUB .D1 *D0(0),B0 ; || ANDW .L2 BL1,BL0,B1
++composed_068 | 0009091d 0000011f 404411c1 4000e845 400f8d75 00001883 d0001d4d 80103f07 0a1003ae | (SHLD_I(L1X, B0, 0x4u, D0, 1u), MVC(S1, TSC, D0, 1u), LDD_P(PRED_NOT(A3), D2, D15, 0x0u, B0, 1u), MVK32(L2, 0x0ll, B0, 1u), LDW(D1, A0, 0x100u, BL0, 1u), VSHRM1B_P(PRED_NOT(A3), S2, VB0, B1, VBM0, 1u), VADDW(C2, VB0, VBM1, VB2)) | SHLD .L1X B0,0x4,D0 ; || MVC .S1 TSC,D0 ; || [!A3] LDD .D2 *D15(0),B0 ; || MVK32 .L2 0,B0 ; || LDW .D1 *A0(0x100),BL0 ; || [!A3] VSHRM1B .S2 VB0,B1,VBM0 ; || VADDW .C2 VB0,VBM1,VB2
++composed_069 | 0300001d 40184f8d 85082109 011000cf 4881af15 06000743 1d000801 c0005844 | (SLDUB(D1, D0, 0x1u, B0, 1u), MVDLY4(N1, AM0, AM1, 1u), MVC(C2, CUCR0, VB0, 1u), LDUB_R(D2, A3, A8, B2, 1u), ORW_P(PRED_NOT(A0), L2, B0, BL0, B1, 1u), MV(L1, A0, A7, 1u), MVKU32(S1, 0x1u, AL0)) | SLDUB .D1 *D0++(0x1),B0 ; || MVDLY4 .N1 AM0,AM1 ; || MVC .C2 CUCR0,VB0 ; || LDUB .D2 *A3(A8),B2 ; || [!A0] ORW .L2 B0,BL0,B1 ; || MV .L1 A0,A7 ; || MVKU32 .S1 0x1,AL0
++composed_070 | 0600001d 14000b83 01f1c064 | (SUBRW_P(PRED(A2), L2, B0, 0x0u, B5, 1u), HWAOPXFER_A(S1, SA3)) | [A2] SUBRW .L2 B0,0,B5 ; || HWAOPXFER .S1 SA3,MMA_ANY
++composed_071 | c0c2fb89 00180002 | (MPYWW(N1, A11, A12, AL0, 1u), VDUPB(L2, BL0, VB0)) | MPYWW .N1 A11,A12,AL0 ; || VDUPB .L2 BL0,VB0
++composed_072 | 8100502f 1c545181 140047c9 0218023d 81040807 c6183f82 | (VMV(C2, VB1, VBM0, 1u), SHLW(L1X, B1, 0x5u, A7, 1u), ANDW(M1, A1, A0, A5, 1u), ANDW(D1, D0, D1, A0, 1u), MV(S2X, A0, BM0, 1u), VSHRM4B(L2, VBL0, BL1, VBL1)) | VMV .C2 VB1,VBM0 ; || SHLW .L1X B1,0x5,A7 ; || ANDW .M1 A1,A0,A5 ; || ANDW .D1 D0,D1,A0 ; || MV .S2X A0,BM0 ; || VSHRM4B .L2 VBL0,BL1,VBL1
++composed_073 | 80481187 02040ac3 140042ca | (SHLW(S2, BL0, 0x4u, BM0, 1u), SUBD(L2X, A0, BL0, B0, 1u), SUBD(M2, B1, B0, B5)) | SHLW .S2 BL0,0x4,BM0 ; || SUBD .L2X A0,BL0,B0 ; || SUBD .M2 B1,B0,B5
++composed_074 | f8f744c1 44f2487d c1040807 01080805 80001842 | (ANDW_I(L1X, B13, 0xfu, AL14, 1u), ADDW(D2, A9, A15, D1, 1u), MV(S2X, A0, BL0, 1u), MV(S1, AL0, A0, 1u), MVKU32(L2, 0x0u, BM0)) | ANDW .L1X B13,0xf,AL14 ; || ADDW .D2 A9,A15,D1 ; || MV .S2X A0,BL0 ; || MV .S1 AL0,A0 ; || MVKU32 .L2 0,BM0
++composed_075 | 80142525 9c12828f 00545c43 64134712 | (XORD(S1X, B0, 0x1u, AM0, 1u), ADDW_I(C2, B10, 0x1u, BM7, 1u), PACKW(L2X, A1, B5, B0, 1u), STB_PI(D2, B9, A6, 0x1u)) | XORD .S1X B0,0x1,AM0 ; || ADDW .C2 B10,0x1,BM7 ; || PACKW .L2X A1,B5,B0 ; || STB .D2 B9,*A6++(0x1)
++composed_076 | c000071d 00d0005d 00000817 0000003f 481889fd 001436cf 0202fb81 140041c9 c18400e3 42001b3d 80103887 c100080a | (ADDD_I_P(PRED_NOT(A2), D2, D2, 0x1u, D2, 1u), VPUTW_P(PRED_NOT(A5), C2X, A0, 0x1u, CUCR0, 1u), CMPGTUW_I_P(PRED(A5), L1, A11, 0x800u, A0, 1u), ADDD(M1, A1, A0, A5, 1u), VLMBD1D(L2X, A0, VBL0, 1u), SUBRW(D1, A0, 0x20u, D0, 1u), CMPEQW_I(S2, B0, 0x1u, BM0, 1u), MV(M2, B0, BL0)) | [!A2] ADDD .D2 D2,0x1,D2 ; || [!A5] VPUTW .C2X A0,0x1,CUCR0 ; || [A5] CMPGTUW .L1 A11,0x800,A0 ; || ADDD .M1 A1,A0,A5 ; || VLMBD1D .L2X A0,VBL0 ; || SUBRW .D1 A0,0x20,D0 ; || CMPEQW .S2 B0,0x1,BM0 ; || MV .M2 B0,BL0
++composed_077 | 400b001d c2000a87 02402123 00489181 42086d32 | (SUBW_P(PRED_NOT(A4), S2, B0, BL0, BL0, 1u), VCMPLTSP(L2, VB0, VBL4, P0, 1u), SHLW_P(PRED(A1), L1, AL2, 0x4u, A0, 1u), VST16H(D2, D0)) | [!A4] SUBW .S2 B0,BL0,BL0 ; || VCMPLTSP .L2 VB0,VBL4,P0 ; || [A1] SHLW .L1 AL2,0x4,A0 ; || VST16H .D2 VB0,*D0(SA0++)
++composed_078 | 7000001d 0200005d 00000837 1400476b 02041d80 | (VORW_P(PRED(A0), M2, VB1, VB0, VB5, 1u), EXT_P(PRED_NOT(A2), L1X, B0, 0x20u, 0x20u, A0)) | [A0] VORW .M2 VB1,VB0,VB5 ; || [!A2] EXT .L1X B0,0x20,0x20,A0
++composed_079 | 0002001d 0005001f 00080731 01f00065 810fc82b 82180747 02285c41 c2100ce3 d0200d54 | (STH(D1, A0, D0, 0x0u, 1u), HWAOPXFER(S1, 1u), VMV(M2, SE1PP, VBM0, 1u), ORW_P(PRED(A0), S2, BL0, BL1, BM0, 1u), PACKW(L1, AL1, AL2, A0, 1u), EXTV_VB(L2, 0u, 0x1u, 0x0u, 0x28u, 0u, 12u, 1u), LDW(D2, A0, 0x8u, BL0)) | STH .D1 A0,*D0(0) ; || HWAOPXFER .S1 MMA_ANY ; || VMV .M2 SE1++,VBM0 ; || [A0] ORW .S2 BL0,BL1,BM0 ; || PACKW .L1 AL1,AL2,A0 ; || EXTV .L2 VB0,0x1,0,0x28,BL0 ; || LDW .D2 *A0(0x8),BL0
++composed_080 | 0200001d 00c0005d d213652d 140047e1 24082683 0190001b c2002b2f 04003884 | (VLD16H(D1, A6, SA1, VBL0, 1u), VANDW(L1, A1, A0, A5, 1u), HWAOPEN_P(PRED(A0), L2, VBL0, VB0, 0x9u, MMA0, 1u), MASKH_PSA(0x0u, 0, 1u), VSHRM1B_P(PRED(A5), C2, VB0, BM0, VBL0, 1u), CMPEQW_I(S1, A0, 0x0u, A1)) | VLD16H .D1 *A6(SA1++),VBL0 ; || VANDW .L1 A1,A0,A5 ; || [A0] HWAOPEN .L2 VBL0,VB0,0x9,MMA0 ; || MASKH .P2 PSA0,P0 ; || [A5] VSHRM1B .C2 VB0,BM0,VBL0 ; || CMPEQW .S1 A0,0,A1
++composed_081 | 0b00001d 02040189 d0000f0d 04003983 c2003b8b 400f8d34 | (ADDW(M1X, B0, AM0, A0, 1u), LDUB(D1, A0, 0x0u, BL0, 1u), CMPGTW_I_P(PRED_NOT(A4), L2, B0, 0x0u, B1, 1u), MPYWW(N2, B0, BM0, BL0, 1u), LDH(D2, D15, 0x0u, B0)) | ADDW .M1X B0,AM0,A0 ; || LDUB .D1 *A0(0),BL0 ; || [!A4] CMPGTW .L2 B0,0,B1 ; || MPYWW .N2 B0,BM0,BL0 ; || LDH .D2 *D15(0),B0
++composed_082 | 3000001d 00d0005d 0000011f 04143945 02002b2f 80001751 0670e9e7 4d088809 5d083ffd 01080803 041051c0 | (CMPGTD(S1X, B0, A1, A1, 1u), VSHRM1B_P(PRED_NOT(A5), C2, VB0, BM0, VB0, 1u), STW(D1, D0, A0, 0x100u, 1u), VPACKL4(S2, VB3, VBL7, VB1, 1u), MV(M1, AM2, D3, 1u), MV(D2, D0, D7, 1u), MV(L2, BL0, B0, 1u), SHLD_I_P(PRED_NOT(A0), L1, A1, 0x1u, A1)) | CMPGTD .S1X B0,A1,A1 ; || [!A5] VSHRM1B .C2 VB0,BM0,VB0 ; || STW .D1 D0,*A0(0x100) ; || VPACKL4 .S2 VB3,VBL7,VB1 ; || MV .M1 AM2,D3 ; || MV .D2 D0,D7 ; || MV .L2 BL0,B0 ; || [!A0] SHLD .L1 A1,0x1,A1
++composed_083 | 0000201d cc245187 80005bbc | (SHLW(S2X, A1, 0x2u, BL3, 1u), SUBRD_P(PRED(A0), D1, A1, 0x0u, AM0)) | SHLW .S2X A1,0x2,BL3 ; || [A0] SUBRD .D1 A1,0,AM0
++composed_084 | 0000003f 14006d45 42001b3d c4d05783 d70f8a15 0031024b 02002b2e | (CMPGEUD(S1, A1, A0, A5, 1u), SUBRW(D1, A0, 0x20u, D0, 1u), SHRUW(L2, B1, 0xdu, BL1, 1u), VLDDUP32B_D2(D1, D15, 0x10u, VBL1, 1u), SABRK_M2(M2, 4u, 3u, 1u), VSHRM1B(C2, VB0, BM0, VB0)) | CMPGEUD .S1 A1,A0,A5 ; || SUBRW .D1 A0,0x20,D0 ; || SHRUW .L2 B1,0xd,BL1 ; || VLDDUP32B .D2 *D15(0x10),VBL1 ; || SABRK .M2 0x4,0x3 ; || VSHRM1B .C2 VB0,BM0,VB0
++composed_085 | 0a1001ab 402811c1 c1004823 40080f0d 400f8fd4 | (VADDW(M2, VB0, VBM1, VB2, 1u), SHLD_I(L1, AL0, 0x2u, D0, 1u), VMV(L2, VB1, VBL0, 1u), LDUB(D1, D0, 0x0u, B0, 1u), SLDUW(D2, D15, 0x0u, B0)) | VADDW .M2 VB0,VBM1,VB2 ; || SHLD .L1 AL0,0x2,D0 ; || VMV .L2 VB1,VBL0 ; || LDUB .D1 *D0(0),B0 ; || SLDUW .D2 *D15(0),B0
++composed_086 | 3000001d 041051c1 8508082b 43020d33 2902d00f 14001187 03f86603 01f809bc | (SHLD_I_P(PRED_NOT(A0), L1, A1, 0x1u, A1, 1u), VMV(M2, VBM0, VBM1, 1u), VSTP16H(D2, PREG0, VB0, A4, 0x0u, 1u), MV(C2, B11, B10, 1u), SHLW(S2, B0, 0x0u, B5, 1u), HWALDAB_VBL_SE1PP(L2, 1, 1u), ADDD_I(D1, D0, (-1), A0)) | [!A0] SHLD .L1 A1,0x1,A1 ; || VMV .M2 VBM0,VBM1 ; || VSTP16H .D2 P0,VB0,*A4(0) ; || MV .C2 B11,B10 ; || SHLW .S2 B0,0,B5 ; || HWALDAB .L2 VBL1,SE1++ ; || ADDD .D1 D0,-1,A0
++composed_087 | 0000003f 820003c3 1400523c | (ADDD_I(L2, B0, 0x20u, BM0, 1u), SUBAB(D1, A1, A0, A5)) | ADDD .L2 B0,0x20,BM0 ; || SUBAB .D1 A1,A0,A5
++composed_088 | 0020001d 01f00385 000000ca | (ADDW_I_P(PRED(A0), S1, A0, (-1), A0, 1u), HWARCVS(M2, 0x0, MMA0, VB0)) | [A0] ADDW .S1 A0,-1,A0 ; || HWARCVS .M2 0,MMA0,VB0
++composed_089 | 140056c1 d213650d 01f00025 400f8d55 02003f07 20e40b82 | (SHRUD(L1, A1, A0, A5, 1u), VLD32B_SA1(D1, A6, SA1, VBL0, 1u), HWAOP(S1, LDA, 1u), LDW(D2, D15, 0x0u, B0, 1u), VSHRM1B(S2, VB0, BL0, VB0, 1u), SUBRW(L2X, A0, 0xeu, B8)) | SHRUD .L1 A1,A0,A5 ; || VLD32B .D1 *A6(SA1++),VBL0 ; || HWAOP .S1 ; || LDW .D2 *D15(0),B0 ; || VSHRM1B .S2 VB0,BL0,VB0 ; || SUBRW .L2X A0,0xe,B8
++composed_090 | 00000017 0000001f 020018c5 00143b00 | (MVK64(S1, 0x0ull, A0, 1u), CMPGTUW(L1X, B0, A1, A0)) | MVK64 .S1 0,A0 ; || CMPGTUW .L1X B0,A1,A0
++composed_091 | 000000ff 25f8b7c7 1d0008c1 c0184f8d cc8940af 85082109 c3f004c3 c3a8107c | (VSHRRD(S2, VBL2, 0x1fu, VB9, 1u), MVDLY4(L1, A0, A7, 1u), SLDUB(D1, D0, 0x1u, AL0, 1u), VWUNPKDH(C2, VBM5, VBL3, 1u), MVDLY4(N1, AM0, AM1, 1u), ANDW_I(L2, B0, 0xffu, BL0, 1u), ADDAB(D2, D0, SA2PP, AL0)) | VSHRRD .S2 VBL2,0x1f,VB9 ; || MVDLY4 .L1 A0,A7 ; || SLDUB .D1 *D0++(0x1),AL0 ; || VWUNPKDH .C2 VBM5,VBL3 ; || MVDLY4 .N1 AM0,AM1 ; || ANDW .L2 B0,0xff,BL0 ; || ADDAB .D2 D0,SA2++,AL0
++composed_092 | 8000001d 0300005d 00000317 8a18074b c0184f8d c6180a83 10040713 0100102f 02043941 01d803c5 c2380ce6 | (ORW_P(PRED_NOT(A0), M2, BM0, BM1, BM2, 1u), SLDUB(D1, D0, 0x1u, AL0, 1u), SUBW(L2, BL0, BL1, BL1, 1u), STB(D2X, A4, A8, 0x0u, 1u), VMV(C2, VB0, VB0, 1u), CMPGTD_P(PRED(A3), L1X, B0, AL0, A0, 1u), ADDD_I(S1, AL0, (-3), A0, 1u), EXTV(S2, 0u, 0x3u, 0x18u, 0x0u, 0u)) | [!A0] ORW .M2 BM0,BM1,BM2 ; || SLDUB .D1 *D0++(0x1),AL0 ; || SUBW .L2 BL0,BL1,BL1 ; || STB .D2X A4,*A8(0) ; || VMV .C2 VB0,VB0 ; || [A3] CMPGTD .L1X B0,AL0,A0 ; || ADDD .S1 AL0,-3,A0 ; || EXTV .S2 VBL0,0x3,0x18,0,BL0
++composed_093 | 0900001d c0003447 cc183882 | (VHLMV(S2, VB0, VB0, VBL0, 1u), CMPEQW_I_P(PRED_NOT(A3), L2, BL0, 0x1u, BL3)) | VHLMV .S2 VB0,VB0,VBL0 ; || [!A3] CMPEQW .L2 BL0,0x1,BL3
++composed_094 | 0000b31d 88882d4d 14f010a1 400f8f55 0a10390b c10fc826 | (LDW_R_P(PRED_NOT(A4), D1, D0, A8, D2, 1u), VSHLW_SCALAR(L1, A0, A15, A5, 1u), LDUW_P(PRED_NOT(A0), D2, D15, 0x0u, B0, 1u), VMPYWW(N2, VB0, VBM1, VB2, 1u), VMV(S2, SE1PP, VBL0)) | [!A4] LDW .D1 *D0(A8),D2 ; || VSHLW .L1 A0,A15,A5 ; || [!A0] LDUW .D2 *D15(0),B0 ; || VMPYWW .N2 VB0,VBM1,VB2 ; || VMV .S2 SE1++,VBL0
++composed_095 | 000000ff 1d000805 1d000849 00580d75 c1481d4d 00d27840 | (MV(S1, A0, A7, 1u), MVDLY4(M1, A0, A7, 1u), LDD(D2, D0, 0x28u, A0, 1u), LDW(D1, D0, 0xf4u, AL0, 1u), CMPEQD(L1, A9, A13, A0)) | MV .S1 A0,A7 ; || MVDLY4 .M1 A0,A7 ; || LDD .D2 *D0(0x28),A0 ; || LDW .D1 *D0(0xf4),AL0 ; || CMPEQD .L1 A9,A13,A0
++composed_096 | 0600005d 00000837 0111002f 02081d81 64134713 0a003f03 140042ca | (MVC(C2, CUCR4, CUCR0, 1u), EXT(L1, AL0, 0x20u, 0x20u, A0, 1u), STB_PI(D2, B9, A6, 0x1u, 1u), VSHRM1B(L2, VB0, BL0, VB2, 1u), SUBD_P(PRED(A2), M2, B1, B0, B5)) | MVC .C2 CUCR4,CUCR0 ; || EXT .L1 AL0,0x20,0x20,A0 ; || STB .D2 B9,*A6++(0x1) ; || VSHRM1B .L2 VB0,BL0,VB2 ; || [A2] SUBD .M2 B1,B0,B5
++composed_097 | 0200001d 24082683 c4183887 c1040805 400f8f55 0000001b d60408ec | (HWAOPEN_P(PRED(A0), L2, VBL0, VB0, 0x9u, MMA0, 1u), CMPEQW_I(S2, BL0, 0x1u, BL1, 1u), MV(S1X, B0, AL0, 1u), LDUW(D2, D15, 0x0u, B0, 1u), MASKB_PSA(0x0u, 0, 1u), VLDDUP4D(D1, A8, 0x0u, VBL1)) | [A0] HWAOPEN .L2 VBL0,VB0,0x9,MMA0 ; || CMPEQW .S2 BL0,0x1,BL1 ; || MV .S1X B0,AL0 ; || LDUW .D2 *D15(0),B0 ; || MASKB .P2 PSA0,P0 ; || VLDDUP4D .D1 *A8(0),VBL1
++composed_098 | 3000901d 00000c37 140052bd 810fc82b 80180721 c6009dc7 e0300d55 d85011a2 | (SUBAH_P(PRED_NOT(A3), D1, A1, A0, A5, 1u), VMV(M2, SE1PP, VBM0, 1u), VXORW_P(PRED_NOT(A0), L1, AL0, A1, AM0, 1u), EXTU(S2, B2, 0x20u, 0x30u, BL1, 1u), LDW(D2, A0, 0xcu, AM0, 1u), VSHLW_I(L2, VB0, 0x5u, VBL6)) | [!A3] SUBAH .D1 A1,A0,A5 ; || VMV .M2 SE1++,VBM0 ; || [!A0] VXORW .L1 AL0,A1,AM0 ; || EXTU .S2 B2,0x20,0x30,BL1 ; || LDW .D2 *A0(0xc),AM0 ; || VSHLW .L2 VB0,0x5,VBL6
++composed_099 | 0000501d 0d00005d 14007847 42f80cf3 c1d8093d 86003b8b ddf8c50b 05000809 448783c0 | (CMPEQD(S2, B1, B0, B5, 1u), VST2D(D2, VB0, D0, 0x0u, 1u), ADDW_I_P(PRED_NOT(A1), D1, D0, (-3), AL0, 1u), MPYWW(N2, B0, BM0, BM1, 1u), XORW_I_P(PRED_NOT(A5), M2, BM3, (-1), BL7, 1u), MV(M1, A0, A1, 1u), ADDD_I(L1X, B14, 0x8u, D1)) | CMPEQD .S2 B1,B0,B5 ; || VST2D .D2 VB0,*D0(0) ; || [!A1] ADDW .D1 D0,-3,AL0 ; || MPYWW .N2 B0,BM0,BM1 ; || [!A5] XORW .M2 BM3,-1,BL7 ; || MV .M1 A0,A1 ; || ADDD .L1X B14,0x8,D1
++composed_100 | 8201023d 14005a83 8a18074b 0031708f 00100008 | (ANDW(D1, A4, D0, AM0, 1u), VMINW(L2, VB1, VB0, VB5, 1u), ORW(M2, BM0, BM1, BM2, 1u), SABRK(C2, 5u, 3u, 1u), HWAOPXFER(M1)) | ANDW .D1 A4,D0,AM0 ; || VMINW .L2 VB1,VB0,VB5 ; || ORW .M2 BM0,BM1,BM2 ; || SABRK .C2 0x5,0x3 ; || HWAOPXFER .M1 MMA_ANY
++composed_101 | 0002001d 0000035d 00000017 0203f07d 000f208b 14002527 1d002109 08101383 04102885 14004a81 8c48924e | (ADDKPC(D2, 0x0u, A0, 1u), HWALDA_P(PRED_NOT(A0), N2, SE0, 1u), XORD_P(PRED(A0), S2, B0, 0x0u, B5, 1u), MVDLY4(N1, A0, A7, 1u), SHRW(L2, B0, B1, B2, 1u), NLCINITW(S1, A0, 0x1u, 0x0u, 1u), SUBW(L1, A1, A0, A5, 1u), ORW_I(C2, BM2, 0x4u, BM3)) | ADDKPC .D2 0,A0 ; || [!A0] HWALDA .N2 SE0 ; || [A0] XORD .S2 B0,0,B5 ; || MVDLY4 .N1 A0,A7 ; || SHRW .L2 B0,B1,B2 ; || NLCINITW .S1 A0,0x1,0 ; || SUBW .L1 A1,A0,A5 ; || ORW .C2 BM2,0x4,BM3
++composed_102 | 0900051d 0800005d c0103f03 14001287 ddf8c50b c00407c9 4218c27d 41040801 c0184f8c | (VSHRM1B_P(PRED_NOT(A3), L2, VB0, B1, VBL0, 1u), SHRW_I(S2, B0, 0, B5, 1u), XORW_I_P(PRED(A3), M2, BM3, (-1), BL7, 1u), ANDW(M1X, B0, A0, AL0, 1u), ANDW_P(PRED_NOT(A1), D2, D3, D1, D0, 1u), MV(L1X, B0, D0, 1u), SLDUB(D1, D0, 0x1u, AL0)) | [!A3] VSHRM1B .L2 VB0,B1,VBL0 ; || SHRW .S2 B0,0,B5 ; || [A3] XORW .M2 BM3,-1,BL7 ; || ANDW .M1X B0,A0,AL0 ; || [!A1] ANDW .D2 D3,D1,D0 ; || MV .L1X B0,D0 ; || SLDUB .D1 *D0++(0x1),AL0
++composed_103 | 2000005d ffffffff 14004745 800000cb 029803c8 | (ORW(S1, A1, A0, A5, 1u), HWARCVS(M2, 0x0, MMA0, VBM0, 1u), ADDD_I_P(PRED(A0), M1, AM0, (-23), A0)) | ORW .S1 A1,A0,A5 ; || HWARCVS .M2 0,MMA0,VBM0 ; || [A0] ADDD .M1 AM0,-0x17,A0
++composed_104 | 0030801d 80103f07 0158093d 00c80063 14004765 1d00210a | (VSHRM1B(S2, VB0, B1, VBM0, 1u), ADDW_I_P(PRED(A3), D1, D0, (-11), A0, 1u), HWALDA(L2, VBL0, 1u), VORW_P(PRED_NOT(A0), S1, A1, A0, A5, 1u), MVDLY4(N2, B0, B7)) | VSHRM1B .S2 VB0,B1,VBM0 ; || [A3] ADDW .D1 D0,-11,A0 ; || HWALDA .L2 VBL0 ; || [!A0] VORW .S1 A1,A0,A5 ; || MVDLY4 .N2 B0,B7
++composed_105 | 3000001d 0000011f 041051c1 43080c93 d0001d4d 1d00080b 01040806 | (SHLD_I_P(PRED_NOT(A0), L1, A1, 0x1u, A1, 1u), VSTP16B(D2, PREG0, VB0, D0, 0x0u, 1u), LDW(D1, A0, 0x100u, BL0, 1u), MV(M2, B0, B7, 1u), MV(S2X, A0, B0)) | [!A0] SHLD .L1 A1,0x1,A1 ; || VSTP16B .D2 P0,VB0,*D0(0) ; || LDW .D1 *A0(0x100),BL0 ; || MV .M2 B0,B7 ; || MV .S2X A0,B0
++composed_106 | 000007d7 84380d6d 1e001d87 400038c1 04080742 | (LDD(D1, D0, 0x18u, D1, 1u), EXT(S2, B0, 0x0u, 0x1fu, B7, 1u), CMPEQD_I(L1, A0, (0), D0, 1u), ORW(L2, BL0, B0, B1)) | LDD .D1 *D0(0x18),D1 ; || EXT .S2 B0,0,0x1f,B7 ; || CMPEQD .L1 A0,0,D0 ; || ORW .L2 BL0,B0,B1
++composed_107 | c0c2fb89 20180732 | (MPYWW(N1, A11, A12, AL0, 1u), STH(D2X, A8, D0, 0x2u)) | MPYWW .N1 A11,A12,AL0 ; || STH .D2X A8,*D0(0x2)
++composed_108 | 3000001d a000005d 40103b89 7415c009 05000803 0010200b 80180721 14007845 4212656c | (MPYWW(N1, A0, A1, D0, 1u), HWAOPXFERB_P(PRED(A4), M1, SA3ADV, PSA1ADV, 1u), MV(L2, B0, B1, 1u), HWALDB(N2, VB0, 1u), VXORW_P(PRED_NOT(A0), L1, AL0, A1, AM0, 1u), CMPEQD(S1, A1, A0, A5, 1u), VLD4D_SA1_PI(D1, A4, SA1, VB0)) | MPYWW .N1 A0,A1,D0 ; || [A4] HWAOPXFERB .M1 SA3++,MMA_ANY,PSA1++ ; || MV .L2 B0,B1 ; || HWALDB .N2 VB0 ; || [!A0] VXORW .L1 AL0,A1,AM0 ; || CMPEQD .S1 A1,A0,A5 ; || VLD4D .D1 *A4(SA1++),VB0
++composed_109 | 000d001d 14004ac7 02286e0e | (SUBD_P(PRED_NOT(A5), S2, B1, B0, B5, 1u), VPERMOOH(C2, 1, 2, 0)) | [!A5] SUBD .S2 B1,B0,B5 ; || VPERMOOH .C2 CUCR0,VBM1,VBM2,VB0
++composed_110 | 0d03001d 6000005d c0189183 4212656d 14000b85 c00407c9 04003981 82040746 | (SHLW_P(PRED_NOT(A5), L2, BL2, 0x1u, BL0, 1u), VLD4D_SA1_PI(D1, A4, SA1, VB0, 1u), SUBRW(S1, A0, 0x0u, A5, 1u), ANDW_P(PRED(A2), M1X, B0, A0, AL0, 1u), CMPGTW_I(L1, A0, 0x0u, A1, 1u), ORW_P(PRED_NOT(A0), S2X, A0, BL0, BM0)) | [!A5] SHLW .L2 BL2,0x1,BL0 ; || VLD4D .D1 *A4(SA1++),VB0 ; || SUBRW .S1 A0,0,A5 ; || [A2] ANDW .M1X B0,A0,AL0 ; || CMPGTW .L1 A0,0,A1 ; || [!A0] ORW .S2X A0,BL0,BM0
++composed_111 | 0004501d 000000bf 14002525 41801751 14006f43 c010192b 14006f47 040822ee | (XORD(S1, A0, 0x0u, A5, 1u), STW_P(PRED_NOT(A1), D1X, B0, A0, 0xb8u, 1u), CMPGEUD(L2, B1, B0, B5, 1u), MPYWW(M2, B0, B1, BL0, 1u), CMPGED_P(PRED(A1), S2, B1, B0, B5, 1u), VPUTD(C2, BM0, 0x1u, VB0)) | XORD .S1 A0,0,A5 ; || [!A1] STW .D1X B0,*A0(0xb8) ; || CMPGEUD .L2 B1,B0,B5 ; || MPYWW .M2 B0,B1,BL0 ; || [A1] CMPGED .S2 B1,B0,B5 ; || VPUTD .C2 BM0,0x1,VB0
++composed_112 | 01080805 42086ab3 11022d4c | (MV(S1, AL0, A0, 1u), VSTHSVPACKL(D2, VB0, D0, 1u), LDW_R(D1, A4, D0, A4)) | MV .S1 AL0,A0 ; || VSTHSVPACKL .D2 VB0,*D0(SA0++) ; || LDW .D1 *A4(D0),A4
++composed_113 | 0800001d 08103b89 08062e03 82182d0e | (MPYWW(N1, A0, A1, A2, 1u), CMPGEW_P(PRED(A3), L2X, A8, B0, B2, 1u), VPERMOOB(C2, VBM0, VBM1, VBM0)) | MPYWW .N1 A0,A1,A2 ; || [A3] CMPGEW .L2X A8,B0,B2 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBM0
++composed_114 | 0d00005d ddf8c50b 41003ffc | (XORW_I_P(PRED_NOT(A5), M2, BM3, (-1), BL7, 1u), MV(D2, A0, D0)) | [!A5] XORW .M2 BM3,-1,BL7 ; || MV .D2 A0,D0
++composed_115 | 0b00005d 00000017 0203f07d c4004027 c2182d0f 41000809 1400474b 0238ae03 14243b41 80184f8c | (ADDKPC(D2, 0x0u, A0, 1u), VABSB(S2, VB1, VBL1, 1u), VPERMOOB(C2, VBM0, VBM1, VBL0, 1u), MV(M1, A0, D0, 1u), ORW_P(PRED_NOT(A4), M2, B1, B0, B5, 1u), CMPGEW(L2, BL2, BL3, B0, 1u), CMPGTUD(L1X, B0, A2, A5, 1u), SLDUB(D1, D0, 0x1u, D0)) | ADDKPC .D2 0,A0 ; || VABSB .S2 VB1,VBL1 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBL0 ; || MV .M1 A0,D0 ; || [!A4] ORW .M2 B1,B0,B5 ; || CMPGEW .L2 BL2,BL3,B0 ; || CMPGTUD .L1X B0,A2,A5 ; || SLDUB .D1 *D0++(0x1),D0
++composed_116 | a000201d 140041c9 0c641281 c1040807 010fd02f d210e54d 140056a3 800810a5 40103b88 | (ADDD(M1, A1, A0, A5, 1u), SHRW_I_P(PRED(A4), L1X, B0, 6, A3, 1u), MV(S2X, A0, BL0, 1u), VMV(C2, SE1PP, VB0, 1u), VLD8W_PI_P(PRED(A0), D1, A1, SA1, VBL0, 1u), VSHRUW(L2, VB1, VB0, VB5, 1u), VSHLW_SCALAR(S1, AL0, A0, AM0, 1u), MPYWW(N1, A0, A1, D0)) | ADDD .M1 A1,A0,A5 ; || [A4] SHRW .L1X B0,0x6,A3 ; || MV .S2X A0,BL0 ; || VMV .C2 SE1++,VB0 ; || [A0] VLD8W .D1 *A1(SA1++),VBL0 ; || VSHRUW .L2 VB1,VB0,VB5 ; || VSHLW .S1 AL0,A0,AM0 ; || MPYWW .N1 A0,A1,D0
++composed_117 | 7900001d c03004c1 010fc82b 40103b45 00183f02 | (ANDW_I_P(PRED_NOT(A2), L1, A0, 0x3u, AL0, 1u), VMV(M2, SE1PP, VB0, 1u), CMPGTUD(S1, A0, A1, D0, 1u), VSHRM1B_P(PRED_NOT(A3), L2, VBL0, B1, VB0)) | [!A2] ANDW .L1 A0,0x3,AL0 ; || VMV .M2 SE1++,VB0 ; || CMPGTUD .S1 A0,A1,D0 ; || [!A3] VSHRM1B .L2 VBL0,B1,VB0
++composed_118 | d213650d 14006f43 810fc82b 14243b40 | (VLD32B_SA1(D1, A6, SA1, VBL0, 1u), CMPGEUD(L2, B1, B0, B5, 1u), VMV(M2, SE1PP, VBM0, 1u), CMPGTUD(L1X, B0, A2, A5)) | VLD32B .D1 *A6(SA1++),VBL0 ; || CMPGEUD .L2 B1,B0,B5 ; || VMV .M2 SE1++,VBM0 ; || CMPGTUD .L1X B0,A2,A5
++composed_119 | 000a301d 140047e1 c4142527 060018bd 470f0d13 c1040804 | (VANDW(L1, A1, A0, A5, 1u), XORD_P(PRED(A4), S2X, A0, 0x1u, BL1, 1u), SUBD_P(PRED_NOT(A0), D1, A0, D0, A1, 1u), VSTP32B(D2, PREG0, VB1, D14, 0x0u, 1u), MV(S1X, B0, AL0)) | VANDW .L1 A1,A0,A5 ; || [A4] XORD .S2X A0,0x1,BL1 ; || [!A0] SUBD .D1 A0,D0,A1 ; || VSTP32B .D2 P0,VB1,*D14(0) ; || MV .S1X B0,AL0
++composed_120 | 0300001d 0500005d 140041cb 02285c41 81004827 81101e8f 14006e42 | (ADDD_P(PRED_NOT(A1), M2, B1, B0, B5, 1u), PACKW(L1, AL1, AL2, A0, 1u), VMV(S2, VB1, VBM0, 1u), VGETUB(C2, CUCR0, 0x11u, BM0, 1u), CMPGED_P(PRED_NOT(A0), L2, B1, B0, B5)) | [!A1] ADDD .M2 B1,B0,B5 ; || PACKW .L1 AL1,AL2,A0 ; || VMV .S2 VB1,VBM0 ; || VGETUB .C2 CUCR0,0x11,BM0 ; || [!A0] CMPGED .L2 B1,B0,B5
++composed_121 | 040401c9 0234ca87 22082682 | (ADDD(M1X, B0, A0, A1, 1u), SUBW(S2X, A3, BL3, B0, 1u), HWAOPEN(L2, VBL0, VBL0, 0x8u, MMA0)) | ADDD .M1X B0,A0,A1 ; || SUBW .S2X A3,BL3,B0 ; || HWAOPEN .L2 VBL0,VBL0,0x8,MMA0
++composed_122 | 1d000801 01080804 | (MV(L1, A0, A7, 1u), MV(S1, AL0, A0)) | MV .L1 A0,A7 ; || MV .S1 AL0,A0
++composed_123 | 0d00001d 068697c3 400f8d15 40181181 06003907 810fc82a | (SHRUD_I_P(PRED_NOT(A5), L2X, A10, 0x28u, B1, 1u), LDB(D2, D15, 0x0u, B0, 1u), SHLW(L1, AL0, 0x1u, D0, 1u), CMPGTW(S2, B0, BL0, B1, 1u), VMV(M2, SE1PP, VBM0)) | [!A5] SHRUD .L2X A10,0x28,B1 ; || LDB .D2 *D15(0),B0 ; || SHLW .L1 AL0,0x1,D0 ; || CMPGTW .S2 B0,BL0,B1 ; || VMV .M2 SE1++,VBM0
++composed_124 | 42040189 001003c1 470f0d13 0208fb45 14007843 140041c6 | (ADDW(M1X, B0, AM0, D0, 1u), ADDD_I(L1, A0, 0x1u, A0, 1u), VSTP32B(D2, PREG0, VB1, D14, 0x0u, 1u), CMPGTUD(S1, AL3, AL0, A0, 1u), CMPEQD(L2, B1, B0, B5, 1u), ADDD(S2, B1, B0, B5)) | ADDW .M1X B0,AM0,D0 ; || ADDD .L1 A0,0x1,A0 ; || VSTP32B .D2 P0,VB1,*D14(0) ; || CMPGTUD .S1 AL3,AL0,A0 ; || CMPEQD .L2 B1,B0,B5 ; || ADDD .S2 B1,B0,B5
++composed_125 | 00b3001d 14002527 80142524 | (XORD_P(PRED_NOT(A0), S2, B0, 0x0u, B5, 1u), XORD_P(PRED_NOT(A4), S1X, B0, 0x1u, AM0)) | [!A0] XORD .S2 B0,0,B5 ; || [!A4] XORD .S1X B0,0x1,AM0
++composed_126 | 0000d01d 0200005d 14007b05 1400592b e51f2d35 00140003 00040b81 01f0093c | (CMPGTUW(S1, A1, A0, A5, 1u), MPYWW_P(PRED(A0), M2, B1, B0, B5, 1u), LDH_R(D2, D14, D1, AM1, 1u), VDUPB(L2, A0, VB0, 1u), SUBRW(L1X, B0, 0x0u, A0, 1u), ADDW_I_P(PRED_NOT(A5), D1, A0, (-1), A0)) | CMPGTUW .S1 A1,A0,A5 ; || [A0] MPYWW .M2 B1,B0,B5 ; || LDH .D2 *D14(D1),AM1 ; || VDUPB .L2X A0,VB0 ; || SUBRW .L1X B0,0,A0 ; || [!A5] ADDW .D1 A0,-1,A0
++composed_127 | 0000601d 7000005d 0000025f c1040801 c2000183 f380156d 140047c9 c4004027 26002ace | (MV(L1X, B0, AL0, 1u), ADDW(L2, B0, BL0, BL0, 1u), VLD4D_P(PRED(A2), D1, A0, 0x258u, VBM0, 1u), ANDW_P(PRED_NOT(A2), M1, A1, A0, A5, 1u), VABSB(S2, VB1, VBL1, 1u), VPERM(C2, VB0, VBM0, VB9)) | MV .L1X B0,AL0 ; || ADDW .L2 B0,BL0,BL0 ; || [A2] VLD4D .D1 *A0(0x258),VBM0 ; || [!A2] ANDW .M1 A1,A0,A5 ; || VABSB .S2 VB1,VBL1 ; || VPERM .C2 VB0,VBM0,VB9
++composed_128 | 2000201d 05080823 40181181 04102885 060052bc | (VMV(L2, VBL0, VB1, 1u), SHLW_P(PRED(A0), L1, AL0, 0x1u, D0, 1u), NLCINITW(S1, A0, 0x1u, 0x0u, 1u), SUBAH_P(PRED(A0), D1, A1, D0, A1)) | VMV .L2 VBL0,VB1 ; || [A0] SHLW .L1 AL0,0x1,D0 ; || NLCINITW .S1 A0,0x1,0 ; || [A0] SUBAH .D1 A1,D0,A1
++composed_129 | 09000bc1 c4002be6 | (SUBRD(L1, A0, (-16), A2, 1u), ILUTRDHWAB(VBL1)) | SUBRD .L1 A0,-16,A2 ; || ILUTRDHWAB .S2 0,MMA0,VBL1
++composed_130 | 0002901d 0050005d fffffdd7 0558368f 00280d6d 007805cb c00407c9 04082f41 250fd773 14006f07 22082682 | (VPUTB_P(PRED_NOT(A1), C2, BM0, 0x15u, CUCR1, 1u), LDD_P(PRED_NOT(A3), D1, D0, 0x10u, A0, 1u), ANDW_I(M2, BM0, 0x7u, B0, 1u), ANDW(M1X, B0, A0, AL0, 1u), CMPGEUD(L1, AL0, A0, A1, 1u), STD_PI(D2X, A9, D15, 0xfffffffffffffdd0ull, 1u), CMPGEW_P(PRED(A0), S2, B1, B0, B5, 1u), HWAOPEN(L2, VBL0, VBL0, 0x8u, MMA0)) | [!A1] VPUTB .C2 BM0,0x15,CUCR1 ; || [!A3] LDD .D1 *D0(0x10),A0 ; || ANDW .M2 BM0,0x7,B0 ; || ANDW .M1X B0,A0,AL0 ; || CMPGEUD .L1 AL0,A0,A1 ; || STD .D2X A9,*D15++(-0x230) ; || [A0] CMPGEW .S2 B1,B0,B5 ; || HWAOPEN .L2 VBL0,VBL0,0x8,MMA0
++composed_131 | 00000837 42084e49 02041d81 d70f8a15 41000805 81000823 d4194f0d 81101e8e | (MPYSUHW(M1, AM1, AM0, D0, 1u), EXT(L1X, B0, 0x20u, 0x20u, A0, 1u), VLDDUP32B_D2(D1, D15, 0x10u, VBL1, 1u), MV(S1, A0, D0, 1u), VMV(L2, VB0, VBM0, 1u), LDUB_POST(D1, D2, 0x1u, BL1, 1u), VGETUB(C2, CUCR0, 0x11u, BM0)) | MPYSUHW .M1 AM1,AM0,D0 ; || EXT .L1X B0,0x20,0x20,A0 ; || VLDDUP32B .D2 *D15(0x10),VBL1 ; || MV .S1 A0,D0 ; || VMV .L2 VB0,VBM0 ; || LDUB .D1 *D2++(0x1),BL1 ; || VGETUB .C2 CUCR0,0x11,BM0
++composed_132 | 04142885 06287902 | (NLCINITW(S1X, B0, 0x1u, 0x0u, 1u), CMPGTW(L2, BL1, BL2, B1)) | NLCINITW .S1X B0,0x1,0 ; || CMPGTW .L2 BL1,BL2,B1
++composed_133 | 000f8fcd 81080823 80003447 d70f8a14 | (SLDUW(D1, D15, 0x0u, A0, 1u), VMV(L2, VBL0, VBM0, 1u), VHLMV(S2, VB0, VB0, VBM0, 1u), VLDDUP32B_D2(D1, D15, 0x10u, VBL1)) | SLDUW .D1 *D15(0),A0 ; || VMV .L2 VBL0,VBM0 ; || VHLMV .S2 VB0,VB0,VBM0 ; || VLDDUP32B .D2 *D15(0x10),VBL1
++composed_134 | b000001d 14007907 021818af 00541781 14004ea8 | (CMPGTW(S2, B1, B0, B5, 1u), VMINSP(VBM0, VBM1, VB0, 1u), SHRUW_P(PRED_NOT(A4), L1X, B0, 0x5u, A0, 1u), VMAXW(M1, A1, A0, A5)) | CMPGTW .S2 B1,B0,B5 ; || VMINSP .C2 VBM0,VBM1,VB0 ; || [!A4] SHRUW .L1X B0,0x5,A0 ; || VMAXW .M1 A1,A0,A5
++composed_135 | 0000301d 0000005f 4380103d c60879c3 c1405eaf 810008c1 04083844 | (ADDAB_P(PRED_NOT(A0), D1, A0, SA0PP, D0, 1u), CMPGTD_I(L2, BL1, 0x40, BL1, 1u), VGETUH(C2, CUCR1, 0x14u, BL0, 1u), MVDLY4(L1, A0, AM0, 1u), CMPEQD(S1, AL0, A0, A1)) | [!A0] ADDAB .D1 A0,SA0++,D0 ; || CMPGTD .L2 BL1,0x40,BL1 ; || VGETUH .C2 CUCR1,0x14,BL0 ; || MVDLY4 .L1 A0,AM0 ; || CMPEQD .S1 AL0,A0,A1
++composed_136 | 14007b47 700020c9 0a10190b 101812a1 020401c2 | (CMPGTUD(S2, B1, B0, B5, 1u), HWAXFERB(N1, CMAT, 0, 1, 1u), VMPYWW(M2, VB0, VBM1, VB2, 1u), VSHRW(L1, AL0, 0x1u, A4, 1u), ADDD(L2X, A0, BL0, B0)) | CMPGTUD .S2 B1,B0,B5 ; || HWAXFERB .N1 CMAT,MMA_ANY,PSA0++ ; || VMPYWW .M2 VB0,VBM1,VB2 ; || VSHRW .L1 AL0,0x1,A4 ; || ADDD .L2X A0,BL0,B0
++composed_137 | 000b001d 0020005d 0000031f 005836af 4203ed53 04082b41 41032711 41000809 00002be7 c0100725 ca280ce2 | (VPUTH_P(PRED(A0), C2, BM0, 0x5u, CUCR0, 1u), VST8W_SA0PP(D2, VB0, A7, 1u), DIVW(L1, AL0, A0, A1, 1u), STB_DR(D1X, B0, A6, D0, 1u), MV(M1, A0, D0, 1u), ILUTRDHWAB_P(PRED_NOT(A4), VB0, 1u), VXORW(S1, A0, A1, AL0, 1u), EXTV(L2, 0u, 0x2u, 0x18u, 0x0u, 2u)) | [A0] VPUTH .C2 BM0,0x5,CUCR0 ; || VST8W .D2 VB0,*A7(SA0++) ; || DIVW .L1 AL0,A0,A1 ; || STB .D1X B0,*A6(D0) ; || MV .M1 A0,D0 ; || [!A4] ILUTRDHWAB .S2 0,MMA0,VB0 ; || VXORW .S1 A0,A1,AL0 ; || EXTV .L2 VBL0,0x2,0x18,0,BL2
++composed_138 | 0020601d 9000005d 81f805c9 82182d0f c0511b87 0218074b 7a040a0d 64134713 c1000803 00083884 | (ANDW_I_P(PRED_NOT(A3), M1, AM0, (-1), AM0, 1u), VPERMOOB(C2, VBM0, VBM1, VBM0, 1u), VMAXW(S2, VB4, VB5, VBL0, 1u), ORW(M2, BM0, BM1, B0, 1u), VLDDUP32B_P(PRED(A2), D1, A8, 0x0u, VB14, 1u), STB_PI(D2, B9, A6, 0x1u, 1u), MV(L2, B0, BL0, 1u), CMPEQW_I_P(PRED(A0), S1, AL0, 0x0u, A0)) | [!A3] ANDW .M1 AM0,-1,AM0 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBM0 ; || VMAXW .S2 VB4,VB5,VBL0 ; || ORW .M2 BM0,BM1,B0 ; || [A2] VLDDUP32B .D1 *A8(0),VB14 ; || STB .D2 B9,*A6++(0x1) ; || MV .L2 B0,BL0 ; || [A0] CMPEQW .S1 AL0,0,A0
++composed_139 | 0300001d 14006ac1 20180733 001017c2 | (MODUW(L1, A1, A0, A5, 1u), STH(D2X, A8, D0, 0x2u, 1u), SHRUD_I_P(PRED_NOT(A0), L2, B0, 0x1u, B0)) | MODUW .L1 A1,A0,A5 ; || STH .D2X A8,*D0(0x2) ; || [!A0] SHRUD .L2 B0,0x1,B0
++composed_140 | a670005d 02002b2f c01018bd 140025e7 5d083ffd 140047cb 01010841 00c80063 14004288 | (VSHRM1B_P(PRED_NOT(A2), C2, VB0, BM0, VB0, 1u), SUBD(D1, A0, A1, AL0, 1u), ANDD(S2, B0, 0x0u, B5, 1u), MV(D2, D0, D7, 1u), ANDW_P(PRED(A2), M2, B1, B0, B5, 1u), MVDLY2(L1, A4, A0, 1u), HWALDA(L2, VBL0, 1u), SUBW_P(PRED(A4), M1, A1, A0, A5)) | [!A2] VSHRM1B .C2 VB0,BM0,VB0 ; || SUBD .D1 A0,A1,AL0 ; || ANDD .S2 B0,0,B5 ; || MV .D2 D0,D7 ; || [A2] ANDW .M2 B1,B0,B5 ; || MVDLY2 .L1 A4,A0 ; || HWALDA .L2 VBL0 ; || [A4] SUBW .M1 A1,A0,A5
++composed_141 | 0000031d c01411c3 1400470b 00489181 021818af d4194f0d 44f2487d 01f438c4 | (SHLD_I(L2X, A0, 0x1u, BL0, 1u), XORW(M2, B1, B0, B5, 1u), SHLW(L1, AL2, 0x4u, A0, 1u), VMINSP(VBM0, VBM1, VB0, 1u), LDUB_POST(D1, D2, 0x1u, BL1, 1u), ADDW_P(PRED_NOT(A0), D2, A9, A15, D1, 1u), CMPEQD_I(S1X, B0, (-1), A0)) | SHLD .L2X A0,0x1,BL0 ; || XORW .M2 B1,B0,B5 ; || SHLW .L1 AL2,0x4,A0 ; || VMINSP .C2 VBM0,VBM1,VB0 ; || LDUB .D1 *D2++(0x1),BL1 ; || [!A0] ADDW .D2 A9,A15,D1 ; || CMPEQD .S1X B0,-1,A0
++composed_142 | 00000a1d 04003983 400f8f35 c408180f 14005a81 82180766 | (CMPGTW_I(L2, B0, 0x0u, B1, 1u), LDUH_P(PRED(A4), D2, D15, 0x0u, B0, 1u), VADDSP(VBM0, VB0, VBL1, 1u), VMINW(L1, A1, A0, A5, 1u), VORW(S2, VBL0, VBL1, VBM0)) | CMPGTW .L2 B0,0,B1 ; || [A4] LDUH .D2 *D15(0),B0 ; || VADDSP .C2 VBM0,VB0,VBL1 ; || VMINW .L1 A1,A0,A5 ; || VORW .S2 VBL0,VBL1,VBM0
++composed_143 | 00000117 14004745 c1003fbd 40401d55 1400592a | (ORW(S1, A1, A0, A5, 1u), MV(D1, A0, AL0, 1u), LDW(D2, A0, 0x104u, B0, 1u), MPYWW(M2, B1, B0, B5)) | ORW .S1 A1,A0,A5 ; || MV .D1 A0,AL0 ; || LDW .D2 *A0(0x104),B0 ; || MPYWW .M2 B1,B0,B5
++composed_144 | 00d0001d 0000005f 04003985 400f8f55 d213652d c607f907 c00407c9 c60879c2 | (CMPGTW_I_P(PRED_NOT(A5), S1, A0, 0x0u, A1, 1u), LDUW(D2, D15, 0x0u, B0, 1u), VLD16H(D1, A6, SA1, VBL0, 1u), CMPGTW(S2X, A15, BL0, BL1, 1u), ANDW(M1X, B0, A0, AL0, 1u), CMPGTD_I(L2, BL1, 0x40, BL1)) | [!A5] CMPGTW .S1 A0,0,A1 ; || LDUW .D2 *D15(0),B0 ; || VLD16H .D1 *A6(SA1++),VBL0 ; || CMPGTW .S2X A15,BL0,BL1 ; || ANDW .M1X B0,A0,AL0 ; || CMPGTD .L2 BL1,0x40,BL1
++composed_145 | c2000a87 40290731 c2180762 | (SUBW(S2, B0, BL0, BL0, 1u), STH(D1X, B0, D2, 0x4u, 1u), VORW(L2, VBL0, VBL1, VBL0)) | SUBW .S2 B0,BL0,BL0 ; || STH .D1X B0,*D2(0x4) ; || VORW .L2 VBL0,VBL1,VBL0
++composed_146 | 82003b89 02002b2f 140056a2 | (MPYWW(N1, A0, AM0, AM0, 1u), VSHRM1B(C2, VB0, BM0, VB0, 1u), VSHRUW(L2, VB1, VB0, VB5)) | MPYWW .N1 A0,AM0,AM0 ; || VSHRM1B .C2 VB0,BM0,VB0 ; || VSHRUW .L2 VB1,VB0,VB5
++composed_147 | 0900001d c6107f87 02180a82 | (VSHRM4B(S2, VB1, BL1, VBL1, 1u), SUBW_P(PRED_NOT(A3), L2, BL0, BL1, B0)) | VSHRM4B .S2 VB1,BL1,VBL1 ; || [!A3] SUBW .L2 BL0,BL1,B0
++composed_148 | 0600071d 890fd02f 42086d13 0000001b 02285c41 c2000183 000838c7 40290730 | (VMV(C2, SE1PP, VBM2, 1u), VST32B_SA_P(PRED_NOT(A2), D2, VB0, D0, 1u), MASKB_PSA(0x0u, 0, 1u), PACKW(L1, AL1, AL2, A0, 1u), ADDW_P(PRED(A2), L2, B0, BL0, BL0, 1u), CMPEQD_I(S2, BL0, (0), B0, 1u), STH(D1X, B0, D2, 0x4u)) | VMV .C2 SE1++,VBM2 ; || [!A2] VST32B .D2 VB0,*D0(SA0++) ; || MASKB .P2 PSA0,P0 ; || PACKW .L1 AL1,AL2,A0 ; || [A2] ADDW .L2 B0,BL0,BL0 ; || CMPEQD .S2 BL0,0,B0 ; || STH .D1X B0,*D2(0x4)
++composed_149 | 0700001d 00000837 02041d81 82182d0f 14000b87 800403c2 | (EXT(L1X, B0, 0x20u, 0x20u, A0, 1u), VPERMOOB(C2, VBM0, VBM1, VBM0, 1u), SUBRW(S2, B0, 0x0u, B5, 1u), ADDD_I_P(PRED_NOT(A2), L2X, A0, 0, BM0)) | EXT .L1X B0,0x20,0x20,A0 ; || VPERMOOB .C2 CUCR0,VBM0,VBM1,VBM0 ; || SUBRW .S2 B0,0,B5 ; || [!A2] ADDD .L2X A0,0,BM0
+diff --git a/src/thames/isa/tests/encodings_to_c.py b/src/thames/isa/tests/encodings_to_c.py
+new file mode 100644
+index 0000000..357fd46
+--- /dev/null
++++ b/src/thames/isa/tests/encodings_to_c.py
+@@ -0,0 +1,203 @@
++#!/usr/bin/env python3
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++"""Turn encodings.txt into the C program that checks it.
++
++Each line becomes one call of the CASE macro: it assembles the packet the line
++names with this driver's macros and compares the words against the ones TI's
++tools encoded that same packet to.  A case named in xfails.txt is expected to
++compare unequal, and fails the run if it does not.
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++PROLOGUE = """/* Generated from encodings.txt by encodings_to_c.py.  Do not edit. */
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "assembler.h"
++#include "thames_kernel_buffer.h"
++
++static unsigned failures;
++static unsigned expected_failures;
++
++static void
++report(const char *name, const char *assembly, int expect_failure,
++       const uint32_t *got, unsigned got_words,
++       const uint32_t *expected, unsigned expected_words)
++{
++   int equal = got_words == expected_words &&
++               memcmp(got, expected, expected_words * sizeof *got) == 0;
++   unsigned i;
++
++   if (equal && !expect_failure)
++      return;
++
++   if (equal) {
++      failures++;
++      printf("XPASS %s: %s\\n", name, assembly);
++      printf("  encodes as TI's tools do now; drop it from xfails.txt\\n");
++      return;
++   }
++
++   if (expect_failure)
++      expected_failures++;
++   else
++      failures++;
++
++   printf("%s %s: %s\\n", expect_failure ? "XFAIL" : "FAIL", name, assembly);
++   printf("  expected:");
++   for (i = 0; i < expected_words; i++)
++      printf(" %08x", expected[i]);
++   printf("\\n  got:     ");
++   for (i = 0; i < got_words; i++)
++      printf(" %08x", got[i]);
++   printf("\\n");
++}
++
++/* The packet is assembled into a buffer of its own: an encoder that runs off
++ * the end of the words it should have written is a failure to report, not a
++ * corruption of the next case.
++ */
++#define CASE(name, assembly, expect_failure, packet, ...)                  \\
++   do {                                                                    \\
++      struct packet_state packet_state = {0};                              \\
++      static const uint32_t expected[] = {__VA_ARGS__};                    \\
++      struct thames_kernel_buffer *buf = thames_kernel_buffer_new();                                 \\
++                                                                           \\
++      (packet);                                                            \\
++      packet_flush(&packet_state, buf);                                \\
++      report(name, assembly, expect_failure, buf->data,                    \\
++             (unsigned)(buf->cursor - buf->data), expected,                \\
++             (unsigned)(sizeof expected / sizeof expected[0]));            \\
++      thames_kernel_buffer_free(buf);                                      \\
++   } while (0)
++
++int
++main(void)
++{
++"""
++
++EPILOGUE = """
++   printf("%u of %u cases failed, %u expected failures\\n",
++          failures, num_cases, expected_failures);
++   return failures != 0;
++}
++"""
++
++
++def read_xfails(path: Path) -> set[str]:
++    return {line.split("#")[0].strip()
++            for line in path.read_text().splitlines()
++            if line.split("#")[0].strip()}
++
++
++REFUSALS_PROLOGUE = """/* Generated from refusals.txt by encodings_to_c.py.  Do not edit. */
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "assembler.h"
++#include "thames_kernel_buffer.h"
++
++/* Each refused form is emitted in a forked child: the assembler aborts
++ * rather than encode a word the hardware would misread, so the child
++ * must die of SIGABRT.
++ */
++#define REFUSAL(name, expr)                                                \\
++   static void refuse_##name(void)                                         \\
++   {                                                                       \\
++      struct packet_state packet_state = {0};                             \\
++      struct thames_kernel_buffer *buf = thames_kernel_buffer_new();                                 \\
++      (expr);                                                              \\
++      packet_flush(&packet_state, buf);                               \\
++   }
++"""
++
++
++def refusals_to_c(refusals_path: Path, output: Path) -> int:
++    cases = []
++    for raw in refusals_path.read_text().splitlines():
++        if not raw.strip() or raw.startswith("#"):
++            continue
++        name, expr, assembly = (f.strip() for f in raw.split("|", 2))
++        cases.append((name, expr, assembly))
++
++    with output.open("w") as f:
++        f.write(REFUSALS_PROLOGUE)
++        for name, expr, _ in cases:
++            f.write("REFUSAL(%s, %s)\n" % (name, expr))
++        f.write("\nstatic const struct {\n"
++                "   const char *name;\n   const char *assembly;\n"
++                "   void (*refuse)(void);\n} refusals[] = {\n")
++        for name, _, assembly in cases:
++            f.write('   { "%s", "%s", refuse_%s },\n'
++                    % (name, assembly.replace('"', '\\"'), name))
++        f.write("};\n\n")
++        f.write("""int
++main(void)
++{
++   for (unsigned i = 0; i < sizeof refusals / sizeof refusals[0]; i++) {
++      pid_t pid = fork();
++      if (pid == 0) {
++         refusals[i].refuse();
++         _exit(0); /* only reached if the assembler did not abort */
++      }
++      int status;
++      waitpid(pid, &status, 0);
++      if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT)) {
++         printf("FAIL %s: %s was not refused\\n",
++                refusals[i].name, refusals[i].assembly);
++         return 1;
++      }
++   }
++   printf("%u refused forms abort as expected\\n",
++          (unsigned)(sizeof refusals / sizeof refusals[0]));
++   return 0;
++}
++""")
++    return 0
++
++
++def main(argv: list[str]) -> int:
++    if len(argv) > 1 and argv[1] == "--refusals":
++        return refusals_to_c(Path(argv[2]), Path(argv[3]))
++    corpus, xfails_path, output = Path(argv[1]), Path(argv[2]), Path(argv[3])
++
++    cases = []
++    for raw in corpus.read_text().splitlines():
++        if not raw.strip() or raw.startswith("#"):
++            continue
++        name, words, expr, assembly = (f.strip() for f in raw.split("|", 3))
++        cases.append((name, words.split(), expr, assembly))
++
++    xfails = read_xfails(xfails_path)
++    # A name no case answers to would sit here expecting a failure that can
++    # never be reported, so it is one itself.
++    stray = xfails - {name for name, _, _, _ in cases}
++    if stray:
++        print("%s names cases that are not in %s: %s"
++              % (xfails_path.name, corpus.name, ", ".join(sorted(stray))),
++              file=sys.stderr)
++        return 1
++
++    with output.open("w") as f:
++        f.write(PROLOGUE)
++        f.write("   static const unsigned num_cases = %u;\n\n" % len(cases))
++        for name, words, expr, assembly in cases:
++            expect = 1 if name in xfails else 0
++            asm_c = assembly.replace('"', '\\"')
++            f.write('   CASE("%s", "%s", %d, %s, %s);\n'
++                    % (name, asm_c, expect, expr,
++                       ", ".join("0x%su" % w for w in words)))
++        f.write(EPILOGUE)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff --git a/src/thames/isa/tests/generate_encodings.py b/src/thames/isa/tests/generate_encodings.py
+new file mode 100644
+index 0000000..ae98ab9
+--- /dev/null
++++ b/src/thames/isa/tests/generate_encodings.py
+@@ -0,0 +1,273 @@
++#!/usr/bin/env python3
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++"""Fill in the encoding column of encodings.txt from TI's tools.
++
++Each line of encodings.txt names one execute packet three times: as the
++expression that assembles it with this driver's macros, as the assembly TI's
++tools take, and as the words that assembly encodes to.  This script re-derives
++the third from the second, so the words the test compares against are never
++written by hand.
++
++The tools are not available where Mesa is built, so this is run by hand and the
++file it rewrites is what gets checked in:
++
++    generate_encodings.py [--tool-dir DIR]
++
++Most cases go through asm7x.  The few instructions it will not spell at all
++have no assembly form to give it, and reach the corpus as compiler intrinsics
++in INTRINSIC_SOURCES instead, compiled with cl7x.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import re
++import subprocess
++import sys
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++DEFAULT_CORPUS = HERE / "encodings.txt"
++
++# dis7x prints one line per word: address, encoding, and -- for the second and
++# later words of an execute packet -- a '||' before the mnemonic.
++DIS_LINE = re.compile(
++    r"^\s*0x(?P<addr>[0-9a-f]+)\s+(?P<word>[0-9a-f]{8})\s+(?P<cont>\|\|)?\s*(?P<text>.+?)\s*$")
++
++# What cl7x has to be given to reach the instructions asm7x will not assemble.
++# The compiler may schedule one with a partner, in which case it comes back
++# with its packet-continue bit set; every case here is a packet of one, so that
++# bit is cleared to get the word a lone instruction encodes to.
++INTRINSIC_SOURCES = {
++    "saopen_c2_vbm0": """#include <c7x.h>
++void gen_saopen(void) {
++    __SA_TEMPLATE_v1 tmpl = __gen_SA_TEMPLATE_v1();
++    tmpl.ICNT0 = 32;
++    __SA3_OPEN(tmpl);
++}
++""",
++    "hwaopen_l2": """#include <c7x.h>
++void gen_hwaopen(void) {
++    __HWA_CONFIG_REG_v1 cfg = __gen_HWA_CONFIG_REG_v1();
++    __HWA_OFFSET_REG off = __gen_HWA_OFFSET_REG();
++    __HWAOPEN(cfg, off, 3);
++}
++""",
++}
++
++
++class Case:
++    def __init__(self, name: str, words: list[str], expr: str, asm: str):
++        self.name = name
++        self.words = words
++        self.expr = expr
++        self.asm = asm
++
++    @property
++    def statements(self) -> list[str]:
++        return [s.strip() for s in self.asm.split(";")]
++
++    def line(self) -> str:
++        return f"{self.name} | {' '.join(self.words)} | {self.expr} | {self.asm}\n"
++
++
++def read_corpus(path: Path) -> list:
++    """The corpus in order: a comment or blank line as a str, a case as a Case.
++    Comments are kept in place so the section layout survives a rewrite."""
++    entries: list = []
++    for raw in path.read_text().splitlines():
++        if not raw.strip() or raw.startswith("#"):
++            entries.append(raw)
++            continue
++        name, words, expr, asm = (f.strip() for f in raw.split("|", 3))
++        entries.append(Case(name, words.split(), expr, asm))
++    return entries
++
++
++def tool_paths(tool_dir: str | None) -> tuple[str, str, str, str]:
++    root = Path(tool_dir or os.environ.get(
++        "THAMES_TI_CGT", Path.home() / "ti" / "ti-cgt-c7000_5.0.0.LTS"))
++    tools = {name: root / "bin" / name for name in ("asm7x", "cl7x", "dis7x")}
++    missing = [str(p) for p in tools.values() if not p.exists()]
++    if missing:
++        sys.exit("Not found: %s\nPass --tool-dir or set THAMES_TI_CGT."
++                 % ", ".join(missing))
++    return (str(tools["asm7x"]), str(tools["cl7x"]), str(tools["dis7x"]),
++            str(root / "include"))
++
++
++def disassemble(dis7x: str, obj: Path) -> list[list[tuple[int, str, str]]]:
++    """Split dis7x output into execute packets of (addr, word, text) triples."""
++    out = subprocess.run([dis7x, str(obj)], capture_output=True, text=True,
++                         timeout=60).stdout
++    packets: list[list[tuple[int, str, str]]] = []
++    for line in out.splitlines():
++        m = DIS_LINE.match(line)
++        if not m:
++            continue
++        triple = (int(m.group("addr"), 16), m.group("word"), m.group("text"))
++        if m.group("cont") and packets:
++            packets[-1].append(triple)
++        else:
++            packets.append([triple])
++    return packets
++
++
++# A statement's byte length when it is layout in front of a positioned case: a
++# label reserves nothing, a directive reserves what it names, and any
++# instruction is one 32-bit word.
++SPACE_DIRECTIVE = re.compile(r"^\.space\s+(0x[0-9a-f]+|\d+)$")
++
++
++def statement_bytes(stmt: str) -> int:
++    if stmt.endswith(":"):
++        return 0
++    m = SPACE_DIRECTIVE.match(stmt)
++    if m:
++        return int(m.group(1), 0)
++    return 4
++
++
++def assemble(case: Case, work: Path, asm7x: str, dis7x: str):
++    """One case, one section.
++
++    A branch encodes its target relative to the fetch packet it sits in, so
++    where the packet starts decides the word: giving every case a section of
++    its own puts it at zero, and what a case encodes to does not depend on
++    what the file happens to hold before it.  A case that must sit somewhere
++    other than zero -- a branch at its reference offset inside its fetch
++    packet, or one whose target precedes it -- marks its packet with a leading
++    '>' statement; the statements before the marker are layout (.space,
++    labels, padding) that place the marked packet, and its words, not the
++    section's first packet's, are the ones taken.
++    """
++    src = work / f"{case.name}.asm"
++    obj = work / f"{case.name}.obj"
++    obj.unlink(missing_ok=True)
++
++    stmts = case.statements
++    marked_addr = None
++    marker = next((i for i, s in enumerate(stmts) if s.startswith(">")), None)
++    if marker is not None:
++        marked_addr = sum(statement_bytes(s) for s in stmts[:marker])
++        stmts = [s[1:].strip() if i == marker else s
++                 for i, s in enumerate(stmts)]
++
++    body = "".join((s if s.endswith(":") else "\t" + s) + "\n" for s in stmts)
++    # A mnemonic is a reserved identifier, and most case names are one.
++    label = f"case_{case.name}"
++    src.write_text(f'\t.sect ".text:{label}"\n\t.global {label}\n'
++                   f'{label}:\n{body}')
++    # Without -mv7524 asm7x assembles for an older C7x and rejects the whole
++    # MMA, streaming-engine and interpolated-LUT part of the instruction set.
++    # It encodes everything else identically either way.
++    result = subprocess.run([asm7x, "-mv7524", str(src), "-o", str(obj)],
++                            capture_output=True, text=True, timeout=60)
++    if not obj.exists():
++        error = next((l.strip() for l in result.stdout.splitlines()
++                      if "ERROR" in l), result.stdout.strip())
++        return None, f"asm7x rejected it: {error}"
++
++    packets = disassemble(dis7x, obj)
++    if not packets:
++        return None, "asm7x produced no instructions"
++    if marked_addr is not None:
++        packet = next((p for p in packets if p[0][0] == marked_addr), None)
++        if packet is None:
++            return None, f"no packet at marked offset 0x{marked_addr:x}"
++        return [word for _, word, _ in packet], None
++    # asm7x pads the section out to a fetch packet; the case is the first one.
++    return [word for _, word, _ in packets[0]], None
++
++
++def compile_intrinsic(case: Case, work: Path, cl7x: str, dis7x: str,
++                      include_dir: str):
++    src = work / f"{case.name}.c"
++    obj = work / f"{case.name}.obj"
++    obj.unlink(missing_ok=True)
++    src.write_text(INTRINSIC_SOURCES[case.name])
++    result = subprocess.run(
++        [cl7x, "-O2", "-c", f"-I{include_dir}",
++         f"--obj_directory={work}", f"--asm_directory={work}",
++         "--mma_version=2", "--silicon_version=7120", str(src)],
++        capture_output=True, text=True, timeout=120)
++    if not obj.exists():
++        return None, f"cl7x failed: {result.stderr.strip()[:200]}"
++
++    for packet in disassemble(dis7x, obj):
++        for _, word, text in packet:
++            if text == case.asm:
++                return ["%08x" % (int(word, 16) & ~1)], None
++    return None, f"cl7x did not emit {case.asm!r}"
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--tool-dir", help="TI C7000 code generation tools")
++    ap.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
++    ap.add_argument("--refusals", type=Path,
++                    default=DEFAULT_CORPUS.parent / "refusals.txt",
++                    help="forms the assembler refuses; asm7x must refuse them too")
++    ap.add_argument("--work-dir", type=Path,
++                    help="keep the .asm and .obj files here")
++    args = ap.parse_args()
++
++    asm7x, cl7x, dis7x, include_dir = tool_paths(args.tool_dir)
++    entries = read_corpus(args.corpus)
++    cases = [e for e in entries if isinstance(e, Case)]
++
++    import tempfile
++    with tempfile.TemporaryDirectory() as tmp:
++        work = args.work_dir or Path(tmp)
++        work.mkdir(parents=True, exist_ok=True)
++
++        def derive(case: Case):
++            if case.name in INTRINSIC_SOURCES:
++                return case, *compile_intrinsic(case, work, cl7x, dis7x,
++                                                include_dir)
++            return case, *assemble(case, work, asm7x, dis7x)
++
++        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
++            results = list(pool.map(derive, cases))
++
++        # A form the driver refuses must be one TI's assembler refuses too:
++        # if asm7x accepts it, the refusal is wrong and the run fails.
++        accepted = []
++        if args.refusals.exists():
++            for raw in args.refusals.read_text().splitlines():
++                if not raw.strip() or raw.startswith("#"):
++                    continue
++                name, expr, asm = (f.strip() for f in raw.split("|", 2))
++                words, _ = assemble(Case(name, [], expr, asm), work, asm7x, dis7x)
++                if words is not None:
++                    accepted.append(name)
++        if accepted:
++            print("asm7x accepts forms we refuse: %s" % ", ".join(accepted),
++                  file=sys.stderr)
++            return 1
++
++    failed = [(c, err) for c, words, err in results if words is None]
++    for case, err in failed:
++        print(f"{case.name}: {err}", file=sys.stderr)
++    if failed:
++        print(f"{len(failed)} of {len(cases)} cases could not be encoded; "
++              f"{args.corpus.name} left alone", file=sys.stderr)
++        return 1
++
++    changed = sum(1 for c, words, _ in results if words != c.words)
++    new_words = {id(c): words for c, words, _ in results}
++    with args.corpus.open("w") as f:
++        for entry in entries:
++            if isinstance(entry, Case):
++                entry.words = new_words[id(entry)]
++                f.write(entry.line())
++            else:
++                f.write(entry + "\n")
++    print(f"{len(cases)} cases, {changed} changed")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/thames/isa/tests/meson.build b/src/thames/isa/tests/meson.build
+new file mode 100644
+index 0000000..d3f2698
+--- /dev/null
++++ b/src/thames/isa/tests/meson.build
+@@ -0,0 +1,39 @@
++# Copyright 2025 Texas Instruments Incorporated
++# SPDX-License-Identifier: MIT
++
++encoding_tests_c = custom_target(
++  'thames_encoding_tests.c',
++  input : ['encodings_to_c.py', 'encodings.txt', 'xfails.txt'],
++  output : 'thames_encoding_tests.c',
++  command : [prog_python, '@INPUT0@', '@INPUT1@', '@INPUT2@', '@OUTPUT@'],
++)
++
++test(
++  'thames_asm',
++  executable(
++    'thames_encoding_test',
++    encoding_tests_c,
++    include_directories : [inc_thames, inc_thames_asm],
++    link_with : libthames_asm,
++  ),
++  suite : ['thames'],
++)
++
++# The refused forms: a program that checks the assembler aborts on each one.
++refusal_tests_c = custom_target(
++  'thames_refusal_tests.c',
++  input : ['encodings_to_c.py', 'refusals.txt'],
++  output : 'thames_refusal_tests.c',
++  command : [prog_python, '@INPUT0@', '--refusals', '@INPUT1@', '@OUTPUT@'],
++)
++
++test(
++  'thames_asm_refusals',
++  executable(
++    'thames_refusal_test',
++    refusal_tests_c,
++    include_directories : [inc_thames, inc_thames_asm],
++    link_with : libthames_asm,
++  ),
++  suite : ['thames'],
++)
+diff --git a/src/thames/isa/tests/refusals.txt b/src/thames/isa/tests/refusals.txt
+new file mode 100644
+index 0000000..00c434b
+--- /dev/null
++++ b/src/thames/isa/tests/refusals.txt
+@@ -0,0 +1,25 @@
++# Forms this assembler refuses: it aborts rather than encode a word
++# the hardware would take to mean something else.  One per line, as a case
++# name, the expression that would emit it, and the assembly TI's tools are
++# handed.  A generated program forks once per line and checks the child dies of
++# SIGABRT; generate_encodings.py hands each assembly to asm7x and fails if TI's
++# assembler accepts a form we refuse.
++#
++# <case> | <expression> | <assembly>
++#
++# Two instructions naming the same functional unit: the hardware takes one and
++# drops the other silently, so the packet is refused at flush.
++unit_collision_l1 | (ANDD(L1, A0, 0, A1, 1u), ANDD(L1, A2, 0, A3, 0u)) | ANDD .L1 A0,0,A1 ; || ANDD .L1 A2,0,A3
++# A .D-unit ALU op reaches only the A-side scalar files; a B-side destination
++# would silently encode the A-side twin its nibble names.
++d_unit_bm_dest | ADDD_I(D1, D8, 0, BM3) | ADDD .D1 D8,0,BM3
++# A 32-byte vector store reads its source from the full VB file only; a VBL or
++# VBM source has no store-side encoding and would store the wrong register.
++vst32b_vbl_source | VST32B(D2, VBL1, D7, 0x20u) | VST32B .D2 VBL1,*D7(0x20)
++vstwsvpackb_odd_base | VSTWSVPACKB(D2, VB0, D1) | VSTWSVPACKB .D2 VB0,*D1(SA0++)
++vperm4_source_above_3 | VPERMEEB(C2, VBM4, VBM0, VB0) | VPERMEEB .C2 CUCR0,VBM4,VBM0,VB0
++vperm4_first_source_not_vbm | VPERMEEB(C2, VB0, VBM0, VB0) | VPERMEEB .C2 CUCR0,VB0,VBM0,VB0
++hwaopen_c2_unknown_cucr_pair | HWAOPEN(C2, CUCR0, VBM0, 0x0u, MMA0) | HWAOPEN .C2 CUCR0,VBM0,0,MMA0
++mvc_c2_vbm_above_3_to_cucr | MVC(C2, VBM4, CUCR0) | MVC .C2 VBM4,CUCR0
++hwalda_l2_vbm_source | HWALDA(L2, VBM1) | HWALDA .L2 VBM1
++hwalda_n2_vbl_source | HWALDA(N2, VBL1) | HWALDA .N2 VBL1
+diff --git a/src/thames/isa/tests/xfails.txt b/src/thames/isa/tests/xfails.txt
+new file mode 100644
+index 0000000..7ed86cc
+--- /dev/null
++++ b/src/thames/isa/tests/xfails.txt
+@@ -0,0 +1,6 @@
++# Cases this assembler is known to encode wrongly.  Each name here is expected
++# to compare unequal to TI's tools; one that starts passing fails the run too,
++# so a fix is reported rather than quietly absorbed, and its line is removed
++# with the fix.
++#
++# Empty: every case in encodings.txt encodes as TI's tools do.
+diff --git a/src/thames/meson.build b/src/thames/meson.build
+index 9c4dcf3..8f6200c 100644
+--- a/src/thames/meson.build
++++ b/src/thames/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ inc_thames = include_directories('.')
++inc_thames_asm = include_directories('asm')
+ 
+ isa_xml = files(
+   'isa/alu.xml',
+@@ -222,3 +223,5 @@ libthames_asm = static_library(
+   include_directories : ['.', 'asm'],
+   gnu_symbol_visibility : 'hidden',
+ )
++
++subdir('isa/tests')
+-- 
+2.55.0
+

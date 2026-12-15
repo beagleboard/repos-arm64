@@ -1,0 +1,83 @@
+From f2076df9650df48b89a63812428920951934899a Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 50/59] thames: Mark stride 2 depthwise convolutions as
+ supported
+
+Nothing else for now.
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_dw_schedule.c       |  3 +++
+ src/gallium/drivers/thames/thames_lower.c     | 20 +++++++++++++++++--
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_schedule.c b/src/gallium/drivers/thames/codegen/thames_dw_schedule.c
+index b0f733f..86279e0 100644
+--- a/src/gallium/drivers/thames/codegen/thames_dw_schedule.c
++++ b/src/gallium/drivers/thames/codegen/thames_dw_schedule.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <assert.h>
+ #include <stdint.h>
+ 
+ #include "util/macros.h"
+@@ -66,6 +67,8 @@ thames_dw_schedule(const struct thames_core_info *core_info,
+    unsigned lead;
+    unsigned tile_size;
+ 
++   assert(conv->window.stride_width == 1u || padded_width <= THAMES_DW_MMA_VECTOR);
++
+    if (!dw_choose_chunk_channels(operation, input_plane, padded_width, core_info->dw_tile_budget))
+       return false;
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index d6f6c19..f454746 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -377,6 +377,16 @@ conv_can_schedule(const struct thames_core_info *core_info,
+    return thames_conv_schedule(core_info, &operation, &input, &output);
+ }
+ 
++static unsigned
++calc_padded_input_width(const struct pipe_ml_operation *poperation)
++{
++   struct thames_operation operation = {0};
++
++   copy_conv_shape(&operation, poperation);
++
++   return dw_calc_padded_width(&operation);
++}
++
+ static bool
+ conv_is_padded_by(const struct pipe_ml_operation *poperation, unsigned padding)
+ {
+@@ -442,8 +452,8 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+          return false;
+       }
+ 
+-      if (stride != 1u) {
+-         DBG("convolution: depthwise stride %u is not 1\n", stride);
++      if (stride != 1u && stride != 2u) {
++         DBG("convolution: depthwise stride %u is neither 1 nor 2\n", stride);
+          return false;
+       }
+ 
+@@ -452,6 +462,12 @@ thames_conv_is_supported(const struct thames_core_info *core_info,
+          return false;
+       }
+ 
++      if (stride != 1u && calc_padded_input_width(poperation) > THAMES_DW_MMA_VECTOR) {
++         DBG("convolution: depthwise stride %u on %u columns is not supported\n", stride,
++             input->dims[2]);
++         return false;
++      }
++
+       if (poperation->conv.padding_top > 1u || poperation->conv.padding_left > 1u) {
+          DBG("convolution: depthwise padding top %u left %u is over one\n",
+              poperation->conv.padding_top, poperation->conv.padding_left);
+-- 
+2.55.0
+

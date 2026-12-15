@@ -1,0 +1,1010 @@
+From 4de387e169f6f9d9306f106ae1ba00a8ef108963 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 18/59] thames: Add kernel to convert from/to channels-last
+
+Also add some infrastructure that will be used in the emission of other
+kernels.
+
+In the future we should make operations directly read tensors in both
+orders, but that can be complex so let's keep this kernel around as it
+works in all situations, even if slower.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   |  12 +
+ .../drivers/thames/codegen/thames_emit.h      |  43 ++
+ .../drivers/thames/codegen/thames_graph.c     |   7 +
+ .../drivers/thames/codegen/thames_nchw.c      | 552 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_nchw_priv.h |  29 +
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_lower.c     |  93 +++
+ src/gallium/drivers/thames/thames_ml.c        |  36 +-
+ src/gallium/drivers/thames/thames_operation.h |  33 ++
+ 9 files changed, 805 insertions(+), 1 deletion(-)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_nchw.c
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_nchw_priv.h
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 40f124c..47e263e 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -15,6 +15,14 @@
+ struct thames_kernel_buffer;
+ struct thames_emitter;
+ 
++#define NCHW_EDGE THAMES_VECTOR_SIZE
++
++static inline unsigned
++nchw_calc_final_step(unsigned length, unsigned trips)
++{
++   return length - NCHW_EDGE * (trips - 1u);
++}
++
+ unsigned thames_allocate_constants(struct thames_subgraph *subgraph, unsigned size,
+                                    unsigned align);
+ 
+@@ -39,6 +47,10 @@ int32_t thames_calc_branch_offset(struct thames_emitter *emitter, unsigned branc
+ #define THAMES_A11_SLOT      0x88u
+ #define THAMES_A12_SLOT      0x90u
+ 
++void thames_compile_nchw(struct thames_subgraph *subgraph,
++                         struct thames_operation *operation,
++                         struct thames_kernel_buffer *kernel);
++
+ void thames_compile_graph(struct thames_subgraph *subgraph);
+ 
+ #endif /* THAMES_CODEGEN_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_emit.h b/src/gallium/drivers/thames/codegen/thames_emit.h
+index 82515c9..87b98c2 100644
+--- a/src/gallium/drivers/thames/codegen/thames_emit.h
++++ b/src/gallium/drivers/thames/codegen/thames_emit.h
+@@ -9,16 +9,20 @@
+ #include <assert.h>
+ #include <stdint.h>
+ 
++#include "util/macros.h"
++
+ #include "thames_codegen.h"
+ #include "thames_kernel_buffer.h"
+ 
+ #include "asm/assembler.h"
+ 
+ #define THAMES_EMIT_DELAY_LOAD 5u
++#define THAMES_EMIT_DELAY_ALU  1u
+ 
+ struct thames_emitter {
+    struct thames_kernel_buffer *buf;
+    struct packet_state packet;
++   unsigned constants_slot;
+ };
+ 
+ #define EMIT(insn)                                       \
+@@ -53,6 +57,20 @@ thames_emit_position(struct thames_emitter *emitter)
+ 
+ #define THAMES_EMIT_DELAY_SLOTS 5u
+ 
++static inline void
++thames_emit_delay_slots(struct thames_emitter *emitter)
++{
++   for (unsigned i = 0; i < THAMES_EMIT_DELAY_SLOTS; i++)
++      thames_emit_nop(emitter, 1u);
++}
++
++static inline void
++thames_emit_loop_end(struct thames_emitter *emitter, unsigned loop)
++{
++   EMIT(B_P(PRED(A0), B1, thames_calc_branch_offset(emitter, thames_emit_position(emitter), loop)));
++   thames_emit_delay_slots(emitter);
++}
++
+ static inline void
+ thames_emit_patch_branch(struct thames_emitter *emitter, unsigned branch, unsigned target)
+ {
+@@ -67,4 +85,29 @@ thames_emit_patch_branch(struct thames_emitter *emitter, unsigned branch, unsign
+       thames_emit_nop((emitter), THAMES_EMIT_DELAY_LOAD);       \
+    } while (0)
+ 
++#define THAMES_EMIT_SLOT_ORIGIN(offset, address_range, reg)     \
++   do {                                                         \
++      EMIT(LDUW(D1, THAMES_REG_CONSTANTS_BASE, (offset), reg)); \
++      thames_emit_nop((emitter), THAMES_EMIT_DELAY_LOAD);       \
++      if (thames_address_range_is_in_l2(address_range))         \
++         EMIT(ADDD(D1, reg, THAMES_REG_L2_BASE, reg));          \
++      else                                                      \
++         EMIT(ADDD(D1, reg, THAMES_REG_IO_BASE, reg));          \
++   } while (0)
++
++#define THAMES_EMIT_ADDRESS_RANGE_BASE(reg, address_range)                                          \
++   do {                                                                                             \
++      switch ((address_range)->region) {                                                            \
++      case THAMES_REGION_CONSTANTS:                                                                 \
++         EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, (address_range)->offset, reg));                 \
++         break;                                                                                     \
++      case THAMES_REGION_IO:                                                                        \
++         EMIT(ADDD_I(D1, THAMES_REG_IO_BASE, (address_range)->offset, reg));                        \
++         break;                                                                                     \
++      case THAMES_REGION_L2:                                                                        \
++         EMIT(ADDD_I(D1, THAMES_REG_L2_BASE, (address_range)->offset, reg));                        \
++         break;                                                                                     \
++      }                                                                                             \
++   } while (0)
++
+ #endif /* THAMES_EMIT_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 3ffc749..8a19f3b 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -157,6 +157,13 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+       unsigned status_offset;
+ 
+       status_offset = operations_offset + index * (unsigned)sizeof(struct thames_status_operation);
++      switch (operation->type) {
++      case THAMES_OPERATION_TYPE_TO_NCHW:
++      case THAMES_OPERATION_TYPE_FROM_NCHW:
++         thames_compile_nchw(subgraph, operation, kernel);
++         break;
++      }
++
+       emit_stamp(&emitter, status_offset + end_offset);
+       index++;
+    }
+diff --git a/src/gallium/drivers/thames/codegen/thames_nchw.c b/src/gallium/drivers/thames/codegen/thames_nchw.c
+new file mode 100644
+index 0000000..f9385e4
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_nchw.c
+@@ -0,0 +1,552 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <assert.h>
++
++#include "thames_codegen.h"
++#include "thames_emit.h"
++#include "thames_kernel_buffer.h"
++#include "thames_nchw_priv.h"
++
++#include "asm/assembler.h"
++
++/*
++ * A layout conversion is the transpose of a square block whose edge is the
++ * vector width, so its loads and stores are whole vectors on both the NHWC and
++ * the NCHW side.  The transpose runs as a network of byte de-interleave
++ * permutes on the .C unit, one destination vector each.
++ *
++ * The block's 32 live vectors do not fit the caller-save vector registers a
++ * load or a store can name, so the network is split into two passes -- stages
++ * 0 to 2 over aligned groups of eight, stages 3 and 4 over aligned quads --
++ * with a scratch block between them, the fewest this register file allows.  A
++ * permute reads its operands only from a narrow set of vector registers, so a
++ * stage whose operands are in the working slots moves them there first, while
++ * the loads write those registers directly.
++ *
++ * A permute gathers its 64-byte source pair through a byte-index vector held
++ * in a control register (CUCR0); the operation loads the ascending ramp that
++ * makes it the plain de-interleave into that register once, at its start.
++ */
++
++#define NCHW_REG_BRANCH_PREDICATE                 A0
++#define NCHW_REG_CHANNEL_BLOCK_COUNTER            A1
++#define NCHW_REG_ROW_COUNTER                      A2
++#define NCHW_REG_TILE_COUNTER                     A3
++#define NCHW_REG_NEXT_IS_LAST                     A5
++#define NCHW_REG_STORE_MASK_WIDTH                 A6
++#define NCHW_REG_CHANNEL_BLOCK_COUNT              AL1
++#define NCHW_REG_ROW_COUNT                        AL2
++#define NCHW_REG_TILE_COUNT                       AL3
++#define NCHW_REG_SCRATCH_BASE                     D0
++#define NCHW_REG_SOURCE_CURSOR                    D1
++#define NCHW_REG_DESTINATION_CURSOR0              D2
++#define NCHW_REG_DESTINATION_CURSOR1              D3
++#define NCHW_REG_DESTINATION_CURSOR2              D4
++#define NCHW_REG_DESTINATION_CURSOR3              D5
++#define NCHW_REG_SOURCE_TILE_ORIGIN               D6
++#define NCHW_REG_DESTINATION_TILE_ORIGIN          D7
++#define NCHW_REG_SOURCE_ROW_ORIGIN                D8
++#define NCHW_REG_DESTINATION_ROW_ORIGIN           D9
++#define NCHW_REG_SOURCE_CHANNEL_BLOCK_ORIGIN      D10
++#define NCHW_REG_DESTINATION_CHANNEL_BLOCK_ORIGIN D11
++#define NCHW_REG_STORE_MASK                       PREG0
++#define NCHW_REG_PERMUTE_CONTROL                  CUCR0
++#define NCHW_REG_SLOT0                            VB0
++#define NCHW_REG_SLOT1                            VB1
++#define NCHW_REG_SLOT2                            VB2
++#define NCHW_REG_SLOT3                            VB3
++#define NCHW_REG_SLOT4                            VB4
++#define NCHW_REG_SLOT5                            VB5
++#define NCHW_REG_SLOT6                            VB6
++#define NCHW_REG_SLOT7                            VB7
++#define NCHW_REG_OPERAND0                         VBM0
++#define NCHW_REG_OPERAND1                         VBM1
++#define NCHW_REG_OPERAND2                         VBM2
++#define NCHW_REG_OPERAND3                         VBM3
++
++struct nchw_constants {
++   uint8_t identity_index[NCHW_EDGE];
++
++   uint32_t pad;
++   uint32_t nchw;
++
++   uint32_t scratch;
++};
++
++#define NCHW_DESTINATION_CURSORS \
++   (NCHW_D_BIT(2) | NCHW_D_BIT(3) | NCHW_D_BIT(4) | NCHW_D_BIT(5))
++
++#define NCHW_CONSTANTS_OFFSET(emitter, field) \
++   ((uint32_t)((emitter)->constants_slot + offsetof(struct nchw_constants, field)))
++
++#define NCHW_PERMUTE(emitter, op, source0, source1, destination)                                      \
++   do {                                                                                               \
++      EMIT(op(C2, NCHW_REG_OPERAND##source0, NCHW_REG_OPERAND##source1, NCHW_REG_SLOT##destination)); \
++   } while (0)
++
++#define NCHW_MOVE(emitter, src, dst)                            \
++   do {                                                         \
++      EMIT(VMV(L2, NCHW_REG_SLOT##src, NCHW_REG_OPERAND##dst)); \
++   } while (0)
++
++#define NCHW_SWAP(emitter, y0, x0, y1, x1)         \
++   do {                                            \
++      NCHW_MOVE((emitter), y0, 0);                 \
++      NCHW_MOVE((emitter), x0, 1);                 \
++      NCHW_MOVE((emitter), y1, 2);                 \
++      NCHW_MOVE((emitter), x1, 3);                 \
++      NCHW_PERMUTE((emitter), VPERMEEB, 1, 0, y0); \
++      NCHW_PERMUTE((emitter), VPERMOOB, 1, 0, x0); \
++      NCHW_PERMUTE((emitter), VPERMEEB, 3, 2, y1); \
++      NCHW_PERMUTE((emitter), VPERMOOB, 3, 2, x1); \
++   } while (0)
++
++static void
++emit_source_load(struct thames_emitter *emitter, unsigned dst)
++{
++   switch (dst) {
++   case 0:
++      EMIT(VLD32B(D1, NCHW_REG_SOURCE_CURSOR, 0x0u, NCHW_REG_OPERAND0));
++      break;
++   case 1:
++      EMIT(VLD32B(D1, NCHW_REG_SOURCE_CURSOR, 0x0u, NCHW_REG_OPERAND1));
++      break;
++   case 2:
++      EMIT(VLD32B(D1, NCHW_REG_SOURCE_CURSOR, 0x0u, NCHW_REG_OPERAND2));
++      break;
++   default:
++      EMIT(VLD32B(D1, NCHW_REG_SOURCE_CURSOR, 0x0u, NCHW_REG_OPERAND3));
++      break;
++   }
++
++}
++
++static void
++emit_scratch_load(struct thames_emitter *emitter, unsigned dst, unsigned vector)
++{
++   const uint32_t offset = NCHW_EDGE * vector;
++
++   switch (dst) {
++   case 0:
++      EMIT(VLD32B(D1, NCHW_REG_SCRATCH_BASE, offset, NCHW_REG_OPERAND0));
++      break;
++   case 1:
++      EMIT(VLD32B(D1, NCHW_REG_SCRATCH_BASE, offset, NCHW_REG_OPERAND1));
++      break;
++   case 2:
++      EMIT(VLD32B(D1, NCHW_REG_SCRATCH_BASE, offset, NCHW_REG_OPERAND2));
++      break;
++   default:
++      EMIT(VLD32B(D1, NCHW_REG_SCRATCH_BASE, offset, NCHW_REG_OPERAND3));
++      break;
++   }
++
++}
++
++static void
++emit_scratch_store(struct thames_emitter *emitter, unsigned vector)
++{
++   const uint32_t offset = NCHW_EDGE * vector;
++
++
++   switch (vector % 8u) {
++   case 0:
++      EMIT(VST32B(D2, NCHW_REG_SLOT0, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 1:
++      EMIT(VST32B(D2, NCHW_REG_SLOT1, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 2:
++      EMIT(VST32B(D2, NCHW_REG_SLOT2, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 3:
++      EMIT(VST32B(D2, NCHW_REG_SLOT3, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 4:
++      EMIT(VST32B(D2, NCHW_REG_SLOT4, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 5:
++      EMIT(VST32B(D2, NCHW_REG_SLOT5, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   case 6:
++      EMIT(VST32B(D2, NCHW_REG_SLOT6, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   default:
++      EMIT(VST32B(D2, NCHW_REG_SLOT7, NCHW_REG_SCRATCH_BASE, offset));
++      break;
++   }
++}
++
++static void
++emit_result_store(struct thames_emitter *emitter, unsigned member, bool masked)
++{
++   static const uint32_t source[] = {NCHW_VB_BIT(4), NCHW_VB_BIT(6),
++                                     NCHW_VB_BIT(5), NCHW_VB_BIT(7)};
++
++
++   if (masked) {
++      switch (member) {
++      case 0:
++         EMIT(VSTP32B(D2, NCHW_REG_STORE_MASK, NCHW_REG_SLOT4, NCHW_REG_DESTINATION_CURSOR0, 0x0u));
++         break;
++      case 1:
++         EMIT(VSTP32B(D2, NCHW_REG_STORE_MASK, NCHW_REG_SLOT6, NCHW_REG_DESTINATION_CURSOR1, 0x0u));
++         break;
++      case 2:
++         EMIT(VSTP32B(D2, NCHW_REG_STORE_MASK, NCHW_REG_SLOT5, NCHW_REG_DESTINATION_CURSOR2, 0x0u));
++         break;
++      default:
++         EMIT(VSTP32B(D2, NCHW_REG_STORE_MASK, NCHW_REG_SLOT7, NCHW_REG_DESTINATION_CURSOR3, 0x0u));
++         break;
++      }
++   } else {
++      switch (member) {
++      case 0:
++         EMIT(VST32B(D2, NCHW_REG_SLOT4, NCHW_REG_DESTINATION_CURSOR0, 0x0u));
++         break;
++      case 1:
++         EMIT(VST32B(D2, NCHW_REG_SLOT6, NCHW_REG_DESTINATION_CURSOR1, 0x0u));
++         break;
++      case 2:
++         EMIT(VST32B(D2, NCHW_REG_SLOT5, NCHW_REG_DESTINATION_CURSOR2, 0x0u));
++         break;
++      default:
++         EMIT(VST32B(D2, NCHW_REG_SLOT7, NCHW_REG_DESTINATION_CURSOR3, 0x0u));
++         break;
++      }
++   }
++}
++
++static void
++emit_cursor_step(struct thames_emitter *emitter, unsigned member, uint32_t step)
++{
++   switch (member) {
++   case 0:
++      EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_CURSOR0, step, NCHW_REG_DESTINATION_CURSOR0));
++      break;
++   case 1:
++      EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_CURSOR1, step, NCHW_REG_DESTINATION_CURSOR1));
++      break;
++   case 2:
++      EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_CURSOR2, step, NCHW_REG_DESTINATION_CURSOR2));
++      break;
++   default:
++      EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_CURSOR3, step, NCHW_REG_DESTINATION_CURSOR3));
++      break;
++   }
++
++}
++
++/*
++ * Stages 0 to 2 over one group of eight vectors, whose loads come straight into
++ * the permute operands four at a time because that is all the operands there
++ * are.  A vector past the tile's data is not loaded and its cursor is not
++ * stepped; what the stage reads there ends up in a lane the stores never
++ * reach, because the lane a vector lands in is its own index.
++ */
++static void
++emit_group(struct thames_emitter *emitter, const struct thames_nchw *nchw,
++           unsigned group)
++{
++   for (unsigned half = 0; half < 2; half++) {
++      for (unsigned i = 0; i < 4; i++) {
++         const unsigned vector = 8u * group + 4u * half + i;
++
++         if (vector >= nchw->source.vectors)
++            continue;
++
++         emit_source_load(emitter, i);
++         EMIT(ADDD_I(D1, NCHW_REG_SOURCE_CURSOR, nchw->source.vector_step, NCHW_REG_SOURCE_CURSOR));
++      }
++
++      if (half == 0) {
++         NCHW_PERMUTE(emitter, VPERMEEB, 1, 0, 0);
++         NCHW_PERMUTE(emitter, VPERMOOB, 1, 0, 1);
++         NCHW_PERMUTE(emitter, VPERMEEB, 3, 2, 2);
++         NCHW_PERMUTE(emitter, VPERMOOB, 3, 2, 3);
++      } else {
++         NCHW_PERMUTE(emitter, VPERMEEB, 1, 0, 4);
++         NCHW_PERMUTE(emitter, VPERMOOB, 1, 0, 5);
++         NCHW_PERMUTE(emitter, VPERMEEB, 3, 2, 6);
++         NCHW_PERMUTE(emitter, VPERMOOB, 3, 2, 7);
++      }
++   }
++
++   NCHW_SWAP(emitter, 0, 2, 1, 3);
++   NCHW_SWAP(emitter, 4, 6, 5, 7);
++
++   NCHW_SWAP(emitter, 0, 4, 1, 5);
++   NCHW_SWAP(emitter, 2, 6, 3, 7);
++
++   for (unsigned i = 0; i < 8; i++)
++      emit_scratch_store(emitter, 8u * group + i);
++}
++
++static void
++emit_quad_stores(struct thames_emitter *emitter, const struct thames_nchw *nchw,
++                 unsigned quad)
++{
++   for (unsigned member = 0; member < 4; member++) {
++      const unsigned vector = quad + 8u * member;
++
++      if (vector >= nchw->destination.vectors)
++         continue;
++
++      emit_result_store(emitter, member, nchw->masked);
++      emit_cursor_step(emitter, member, nchw->destination.vector_step);
++   }
++}
++
++/*
++ * Stages 3 and 4 over one quad, with the previous quad's stores between this
++ * quad's loads and its first permute: that is what covers the load latency,
++ * and it is why the stores lag by a quad rather than following the permutes
++ * that produced them.  The first quad has none to issue there.
++ */
++static void
++emit_quad(struct thames_emitter *emitter, const struct thames_nchw *nchw,
++          unsigned quad)
++{
++   for (unsigned member = 0; member < 4; member++)
++      emit_scratch_load(emitter, member, quad + 8u * member);
++
++   if (quad > 0)
++      emit_quad_stores(emitter, nchw, quad - 1u);
++
++   NCHW_PERMUTE(emitter, VPERMEEB, 1, 0, 0);
++   NCHW_PERMUTE(emitter, VPERMOOB, 1, 0, 1);
++   NCHW_PERMUTE(emitter, VPERMEEB, 3, 2, 2);
++   NCHW_PERMUTE(emitter, VPERMOOB, 3, 2, 3);
++
++   NCHW_MOVE(emitter, 0, 0);
++   NCHW_MOVE(emitter, 2, 1);
++   NCHW_MOVE(emitter, 1, 2);
++   NCHW_MOVE(emitter, 3, 3);
++
++   NCHW_PERMUTE(emitter, VPERMEEB, 1, 0, 4);
++   NCHW_PERMUTE(emitter, VPERMOOB, 1, 0, 5);
++   NCHW_PERMUTE(emitter, VPERMEEB, 3, 2, 6);
++   NCHW_PERMUTE(emitter, VPERMOOB, 3, 2, 7);
++}
++
++static void
++emit_tile(struct thames_emitter *emitter, const struct thames_nchw *nchw)
++{
++   const unsigned quad_step = 8u * nchw->destination.vector_step;
++
++   EMIT(MV(D1, NCHW_REG_SOURCE_TILE_ORIGIN, NCHW_REG_SOURCE_CURSOR));
++   EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_TILE_ORIGIN, 0u * quad_step, NCHW_REG_DESTINATION_CURSOR0));
++   EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_TILE_ORIGIN, 1u * quad_step, NCHW_REG_DESTINATION_CURSOR1));
++   EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_TILE_ORIGIN, 2u * quad_step, NCHW_REG_DESTINATION_CURSOR2));
++   EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_TILE_ORIGIN, 3u * quad_step, NCHW_REG_DESTINATION_CURSOR3));
++
++   for (unsigned group = 0; 8u * group < nchw->source.vectors; group++)
++      emit_group(emitter, nchw, group);
++
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++
++   for (unsigned quad = 0; quad < 8; quad++)
++      emit_quad(emitter, nchw, quad);
++
++   emit_quad_stores(emitter, nchw, 7);
++}
++
++static void
++emit_tile_setup(struct thames_emitter *emitter, const struct thames_address_range *scratch)
++{
++   THAMES_EMIT_SLOT_ORIGIN(NCHW_CONSTANTS_OFFSET(emitter, scratch), scratch,
++                           NCHW_REG_SCRATCH_BASE);
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++
++   EMIT(VLD32B(D1, THAMES_REG_CONSTANTS_BASE, NCHW_CONSTANTS_OFFSET(emitter, identity_index), NCHW_REG_OPERAND0));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++   EMIT(MVC(C2, NCHW_REG_OPERAND0, NCHW_REG_PERMUTE_CONTROL));
++   thames_emit_nop(emitter, NCHW_DELAY_PERMUTE);
++}
++
++static void
++emit_nest(struct thames_emitter *emitter, const struct thames_operation *operation)
++{
++   const struct thames_nchw *nchw = &operation->nchw;
++   const struct nchw_side *source = &nchw->source;
++   const struct nchw_side *destination = &nchw->destination;
++   unsigned channel_block_loop = 0;
++   unsigned row_loop = 0;
++   unsigned tile_loop = 0;
++
++   EMIT(MVKU32(L1, nchw->channel_blocks, NCHW_REG_CHANNEL_BLOCK_COUNT));
++   EMIT(MVKU32(L1, nchw->row_groups, NCHW_REG_ROW_COUNT));
++   EMIT(MVKU32(L1, nchw->tiles, NCHW_REG_TILE_COUNT));
++
++   if (nchw->masked) {
++      EMIT(MVKU32(L1, source->vectors, NCHW_REG_STORE_MASK_WIDTH));
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++      EMIT(MASKB_S(S2X, NCHW_REG_STORE_MASK_WIDTH, NCHW_REG_STORE_MASK));
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++   }
++
++   if (nchw->channel_blocks > 1) {
++      EMIT(MVKU32(L1, 0x0u, NCHW_REG_CHANNEL_BLOCK_COUNTER));
++      channel_block_loop = thames_emit_position(emitter);
++   }
++
++   EMIT(MV(D1, NCHW_REG_SOURCE_CHANNEL_BLOCK_ORIGIN, NCHW_REG_SOURCE_ROW_ORIGIN));
++   EMIT(MV(D1, NCHW_REG_DESTINATION_CHANNEL_BLOCK_ORIGIN, NCHW_REG_DESTINATION_ROW_ORIGIN));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++
++   if (nchw->row_groups > 1) {
++      EMIT(MVKU32(L1, 0x0u, NCHW_REG_ROW_COUNTER));
++      row_loop = thames_emit_position(emitter);
++   }
++
++   EMIT(MV(D1, NCHW_REG_SOURCE_ROW_ORIGIN, NCHW_REG_SOURCE_TILE_ORIGIN));
++   EMIT(MV(D1, NCHW_REG_DESTINATION_ROW_ORIGIN, NCHW_REG_DESTINATION_TILE_ORIGIN));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++
++   if (nchw->tiles > 1) {
++      EMIT(MVKU32(L1, 0x0u, NCHW_REG_TILE_COUNTER));
++      tile_loop = thames_emit_position(emitter);
++   }
++
++   emit_tile(emitter, nchw);
++
++   if (nchw->tiles > 1) {
++      const unsigned final = nchw_calc_final_step(operation->ifm.width, nchw->tiles);
++      const unsigned source_step = NCHW_EDGE * source->pixel_step;
++      const unsigned source_final = final * source->pixel_step;
++      const unsigned destination_step = NCHW_EDGE * destination->pixel_step;
++      const unsigned destination_final = final * destination->pixel_step;
++
++      if (nchw->tile_clamped) {
++         EMIT(CMPEQW_I(L1, NCHW_REG_TILE_COUNTER, nchw->tiles - 2u, NCHW_REG_NEXT_IS_LAST));
++         thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++      }
++
++      NCHW_STEP(NCHW_REG_SOURCE_TILE_ORIGIN, 0u, nchw->tile_clamped, source_step, source_final);
++      NCHW_STEP(NCHW_REG_DESTINATION_TILE_ORIGIN, 0u, nchw->tile_clamped, destination_step,
++                destination_final);
++      EMIT(ADDW_I(D1, NCHW_REG_TILE_COUNTER, 0x1u, NCHW_REG_TILE_COUNTER));
++      EMIT(CMPGTW(L1, NCHW_REG_TILE_COUNT, NCHW_REG_TILE_COUNTER, NCHW_REG_BRANCH_PREDICATE));
++      thames_emit_loop_end(emitter, tile_loop);
++   }
++
++   if (nchw->row_groups > 1) {
++      EMIT(ADDD_I(D1, NCHW_REG_SOURCE_ROW_ORIGIN, nchw->tile_rows * source->row_step, NCHW_REG_SOURCE_ROW_ORIGIN));
++      EMIT(ADDD_I(D1, NCHW_REG_DESTINATION_ROW_ORIGIN, nchw->tile_rows * destination->row_step, NCHW_REG_DESTINATION_ROW_ORIGIN));
++      EMIT(ADDW_I(D1, NCHW_REG_ROW_COUNTER, 0x1u, NCHW_REG_ROW_COUNTER));
++      EMIT(CMPGTW(L1, NCHW_REG_ROW_COUNT, NCHW_REG_ROW_COUNTER, NCHW_REG_BRANCH_PREDICATE));
++      thames_emit_loop_end(emitter, row_loop);
++   }
++
++   if (nchw->channel_blocks > 1) {
++      const unsigned final =
++         nchw_calc_final_step(operation->ifm.channels, nchw->channel_blocks);
++      const unsigned source_step = NCHW_EDGE * source->channel_step;
++      const unsigned source_final = final * source->channel_step;
++      const unsigned destination_step = NCHW_EDGE * destination->channel_step;
++      const unsigned destination_final = final * destination->channel_step;
++
++      if (nchw->channel_block_clamped) {
++         EMIT(CMPEQW_I(L1, NCHW_REG_CHANNEL_BLOCK_COUNTER, nchw->channel_blocks - 2u, NCHW_REG_NEXT_IS_LAST));
++         thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);
++      }
++
++      NCHW_STEP(NCHW_REG_SOURCE_CHANNEL_BLOCK_ORIGIN, 0u, nchw->channel_block_clamped, source_step,
++                source_final);
++      NCHW_STEP(NCHW_REG_DESTINATION_CHANNEL_BLOCK_ORIGIN, 0u, nchw->channel_block_clamped, destination_step,
++                destination_final);
++      EMIT(ADDW_I(D1, NCHW_REG_CHANNEL_BLOCK_COUNTER, 0x1u, NCHW_REG_CHANNEL_BLOCK_COUNTER));
++      EMIT(CMPGTW(L1, NCHW_REG_CHANNEL_BLOCK_COUNT, NCHW_REG_CHANNEL_BLOCK_COUNTER, NCHW_REG_BRANCH_PREDICATE));
++      thames_emit_loop_end(emitter, channel_block_loop);
++   }
++}
++
++static void
++emit_nchw(struct thames_emitter *emitter, const struct thames_subgraph *subgraph,
++          const struct thames_operation *operation, bool to_nchw,
++          const struct thames_tensor *nhwc_tensor,
++          const struct thames_tensor *nchw_tensor)
++{
++   if (to_nchw) {
++      THAMES_EMIT_ADDRESS_RANGE_BASE(NCHW_REG_SOURCE_CHANNEL_BLOCK_ORIGIN, &nhwc_tensor->address_range);
++      THAMES_EMIT_SLOT_ORIGIN(NCHW_CONSTANTS_OFFSET(emitter, nchw),
++                              &nchw_tensor->address_range, NCHW_REG_DESTINATION_CHANNEL_BLOCK_ORIGIN);
++   } else {
++      THAMES_EMIT_SLOT_ORIGIN(NCHW_CONSTANTS_OFFSET(emitter, nchw),
++                              &nchw_tensor->address_range, NCHW_REG_SOURCE_CHANNEL_BLOCK_ORIGIN);
++      THAMES_EMIT_ADDRESS_RANGE_BASE(NCHW_REG_DESTINATION_CHANNEL_BLOCK_ORIGIN, &nhwc_tensor->address_range);
++   }
++
++   emit_tile_setup(emitter, &subgraph->scratch);
++   emit_nest(emitter, operation);
++}
++
++static void
++build_constants(struct thames_subgraph *subgraph,
++                struct thames_operation *operation,
++                const struct thames_tensor *nchw_tensor)
++{
++   struct nchw_constants *constants;
++   uint8_t *data;
++
++   operation->constants_size = sizeof(*constants);
++   operation->constants_slot = thames_allocate_constants(subgraph, operation->constants_size,
++                                                         NCHW_CONSTANTS_ALIGN);
++
++   data = subgraph->constants_data + operation->constants_slot;
++   constants = (struct nchw_constants *)data;
++
++   constants->nchw = nchw_tensor->address_range.offset;
++   constants->scratch = subgraph->scratch.offset;
++   for (unsigned i = 0; i < ARRAY_SIZE(constants->identity_index); i++)
++      constants->identity_index[i] = (uint8_t)i;
++}
++
++static void
++compile_nchw(struct thames_emitter *emitter, struct thames_subgraph *subgraph,
++             struct thames_operation *operation, bool to_nchw,
++             const struct thames_tensor *nhwc_tensor,
++             const struct thames_tensor *nchw_tensor)
++{
++   build_constants(subgraph, operation, nchw_tensor);
++
++   emitter->constants_slot = operation->constants_slot;
++   emit_nchw(emitter, subgraph, operation, to_nchw, nhwc_tensor, nchw_tensor);
++}
++
++void
++thames_compile_nchw(struct thames_subgraph *subgraph,
++                    struct thames_operation *operation,
++                    struct thames_kernel_buffer *kernel)
++{
++   const bool to_nchw = operation->type == THAMES_OPERATION_TYPE_TO_NCHW;
++   const struct thames_tensor *nhwc_tensor;
++   const struct thames_tensor *nchw_tensor;
++   struct thames_emitter emitter = {0};
++   unsigned nhwc_idx;
++   unsigned nchw_idx;
++
++   if (to_nchw) {
++      nhwc_idx = operation->input_idx[0];
++      nchw_idx = operation->output_idx;
++   } else {
++      nhwc_idx = operation->output_idx;
++      nchw_idx = operation->input_idx[0];
++   }
++
++   nhwc_tensor = thames_find_tensor(subgraph, nhwc_idx);
++   nchw_tensor = thames_find_tensor(subgraph, nchw_idx);
++
++   assert(nhwc_tensor && nchw_tensor);
++   assert(nchw_tensor->layout == THAMES_LAYOUT_NCHW);
++   assert(!thames_tensor_is_host_edge(subgraph, nchw_tensor));
++   assert(thames_tensor_is_host_edge(subgraph, nhwc_tensor));
++
++   emitter.buf = kernel;
++
++   compile_nchw(&emitter, subgraph, operation, to_nchw, nhwc_tensor,
++                nchw_tensor);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_nchw_priv.h b/src/gallium/drivers/thames/codegen/thames_nchw_priv.h
+new file mode 100644
+index 0000000..56db7a0
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_nchw_priv.h
+@@ -0,0 +1,29 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_NCHW_PRIV_H
++#define THAMES_NCHW_PRIV_H
++
++#include "thames_codegen.h"
++
++#define NCHW_DELAY_PERMUTE 3u
++
++#define NCHW_CONSTANTS_ALIGN THAMES_VECTOR_SIZE
++
++#define NCHW_VB_BIT(number)  (1u << (number))
++#define NCHW_VBM_BIT(number) (1u << (12u + (number)))
++#define NCHW_D_BIT(number)   (1u << (19u + (number)))
++
++#define NCHW_STEP(reg, bit, clamped, normal, final)                       \
++   do {                                                                   \
++      if (!(clamped)) {                                                   \
++         EMIT(ADDD_I(D1, reg, (normal), reg));                            \
++      } else {                                                            \
++         EMIT(ADDD_I_P(PRED_NOT(A5), D1, reg, (normal), reg));            \
++         EMIT(ADDD_I_P(PRED(A5), D1, reg, (final), reg));                 \
++      }                                                                   \
++   } while (0)
++
++#endif /* THAMES_NCHW_PRIV_H */
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index c618a29..92f5b48 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -3,6 +3,7 @@
+ 
+ files_thames = files(
+   'codegen/thames_graph.c',
++  'codegen/thames_nchw.c',
+   'thames_arena.c',
+   'thames_device.c',
+   'thames_fault.c',
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 29d183a..ae099e9 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -9,6 +9,7 @@
+ 
+ #include "pipe/p_state.h"
+ 
++#include "codegen/thames_codegen.h"
+ #include "thames_lower.h"
+ 
+ #define THAMES_TRANSPOSE_BLOCK (THAMES_VECTOR_SIZE * THAMES_VECTOR_SIZE)
+@@ -91,12 +92,89 @@ allocate_tensor_index(struct thames_subgraph *subgraph)
+    return subgraph->tensor_index_count++;
+ }
+ 
++static unsigned
++calc_tile_rows(unsigned height, unsigned width)
++{
++   unsigned rows = 1;
++
++   for (unsigned candidate = 1; candidate <= height; candidate++)
++      if (height % candidate == 0 && candidate * width <= NCHW_EDGE)
++         rows = candidate;
++
++   return rows;
++}
++
++static void
++calc_shape(struct thames_operation *conversion, bool to_nchw,
++           const struct thames_tensor *nhwc_tensor,
++           const struct thames_tensor *nchw_tensor)
++{
++   const struct thames_shape *image = &conversion->ifm;
++   const unsigned plane_stride = thames_tensor_get_plane_stride(nchw_tensor);
++   struct thames_nchw *shape = &conversion->nchw;
++   struct nchw_side nhwc = {0};
++   struct nchw_side nchw = {0};
++   unsigned block_channels;
++   unsigned pixels;
++
++   if (image->channels >= NCHW_EDGE) {
++      shape->channel_blocks = DIV_ROUND_UP(image->channels, NCHW_EDGE);
++      block_channels = NCHW_EDGE;
++      shape->channel_block_clamped = image->channels % NCHW_EDGE != 0;
++   } else {
++      shape->channel_blocks = 1;
++      block_channels = image->channels;
++      shape->channel_block_clamped = false;
++   }
++
++   if (image->width >= NCHW_EDGE) {
++      shape->tile_rows = 1;
++      pixels = NCHW_EDGE;
++      shape->tiles = DIV_ROUND_UP(image->width, NCHW_EDGE);
++      shape->row_groups = image->height;
++      shape->tile_clamped = image->width % NCHW_EDGE != 0;
++   } else {
++      shape->tile_rows = calc_tile_rows(image->height, image->width);
++      pixels = shape->tile_rows * image->width;
++      shape->tiles = 1;
++      shape->row_groups = image->height / shape->tile_rows;
++      shape->tile_clamped = false;
++   }
++
++   nhwc.channel_step = 1;
++   nhwc.pixel_step = image->channels;
++   nhwc.row_step = thames_tensor_get_row_pitch(nhwc_tensor);
++   nhwc.vector_step = image->channels;
++   nhwc.vectors = pixels;
++
++   nchw.channel_step = plane_stride;
++   nchw.pixel_step = 1;
++   nchw.row_step = image->width;
++   nchw.vector_step = plane_stride;
++   nchw.vectors = block_channels;
++
++   if (to_nchw) {
++      shape->source = nhwc;
++      shape->destination = nchw;
++   } else {
++      shape->source = nchw;
++      shape->destination = nhwc;
++   }
++
++   shape->masked = shape->source.vectors < NCHW_EDGE;
++}
++
+ static void
+ lower_conversion(struct thames_subgraph *subgraph,
+                  enum thames_operation_type type, unsigned input,
+                  unsigned output)
+ {
++   const bool to_nchw = type == THAMES_OPERATION_TYPE_TO_NCHW;
+    struct thames_operation conversion = {0};
++   const struct thames_tensor *nhwc_tensor;
++   const struct thames_tensor *nchw_tensor;
++   unsigned nhwc_idx;
++   unsigned nchw_idx;
+ 
+    conversion.type = type;
+    conversion.input_idx[0] = input;
+@@ -104,6 +182,21 @@ lower_conversion(struct thames_subgraph *subgraph,
+    conversion.output_idx = output;
+    conversion.scratch_size = THAMES_TRANSPOSE_BLOCK;
+ 
++   if (to_nchw) {
++      nhwc_idx = input;
++      nchw_idx = output;
++   } else {
++      nhwc_idx = output;
++      nchw_idx = input;
++   }
++
++   nhwc_tensor = thames_find_tensor(subgraph, nhwc_idx);
++   nchw_tensor = thames_find_tensor(subgraph, nchw_idx);
++
++   conversion.ifm = thames_find_tensor(subgraph, input)->shape;
++
++   calc_shape(&conversion, to_nchw, nhwc_tensor, nchw_tensor);
++
+    util_dynarray_append(&subgraph->operations, conversion);
+ }
+ 
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 5df0e31..f187557 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -220,6 +220,24 @@ dump_compiled(struct thames_subgraph *subgraph)
+    dump_bytes(name, subgraph->constants_data, subgraph->constants_size);
+ }
+ 
++static void
++dump_op_constants(struct thames_subgraph *subgraph)
++{
++   const uint8_t *constants;
++   unsigned index = 0;
++   char name[64];
++
++   util_dynarray_foreach (&subgraph->operations, struct thames_operation,
++                          operation) {
++      snprintf(name, sizeof(name), "thames-%03u-op-%03u-constants.bin",
++               subgraph->index, index);
++      index++;
++
++      constants = subgraph->constants_data + operation->constants_slot;
++      dump_bytes(name, constants, operation->constants_size);
++   }
++}
++
+ static void
+ dump_buffers(struct pipe_context *pcontext, struct thames_subgraph *subgraph)
+ {
+@@ -233,6 +251,8 @@ dump_buffers(struct pipe_context *pcontext, struct thames_subgraph *subgraph)
+    snprintf(name, sizeof(name), "thames-%03u-status.bin", subgraph->index);
+    dump_buffer(pcontext, name, subgraph->status_rsrc, 0, status_size);
+ 
++   dump_op_constants(subgraph);
++
+    util_dynarray_foreach (&subgraph->tensors, struct thames_tensor, tensor) {
+       if (!thames_tensor_is_host_edge(subgraph, tensor))
+          continue;
+@@ -602,6 +622,19 @@ thames_ml_subgraph_invoke(struct pipe_context *pcontext,
+    subgraph->sync_point = sync_op.timeline_value;
+ }
+ 
++static const char *
++get_operation_type_name(const struct thames_operation *operation)
++{
++   switch (operation->type) {
++   case THAMES_OPERATION_TYPE_TO_NCHW:
++      return "to_nchw";
++   case THAMES_OPERATION_TYPE_FROM_NCHW:
++      return "from_nchw";
++   }
++
++   UNREACHABLE("unknown operation type");
++}
++
+ static void
+ thames_report_operations(struct thames_subgraph *subgraph,
+                          const struct thames_status *status)
+@@ -615,6 +648,7 @@ thames_report_operations(struct thames_subgraph *subgraph,
+                                i);
+       const struct thames_tensor *output =
+          thames_find_tensor(subgraph, operation->output_idx);
++      const char *type_name = get_operation_type_name(operation);
+       const uint64_t finished = status->operations[i].end_tsc;
+       uint64_t started;
+       uint64_t total;
+@@ -632,7 +666,7 @@ thames_report_operations(struct thames_subgraph *subgraph,
+ 
+       total = finished - started;
+ 
+-      DBG("op %u %ux%ux%u cycles %" PRIu64 "\n", i, output->shape.height,
++      DBG("op %u %s %ux%ux%u cycles %" PRIu64 "\n", i, type_name, output->shape.height,
+           output->shape.width, output->shape.channels, total);
+    }
+ }
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 1aec357..60a62df 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -63,6 +63,30 @@ struct thames_tensor {
+    bool is_external_output;
+ };
+ 
++struct nchw_side {
++   unsigned channel_step;
++   unsigned pixel_step;
++   unsigned row_step;
++   unsigned vector_step;
++   unsigned vectors;
++};
++
++struct thames_nchw {
++   unsigned tile_rows;
++
++   unsigned channel_blocks;
++   unsigned row_groups;
++   unsigned tiles;
++
++   bool channel_block_clamped;
++   bool tile_clamped;
++
++   struct nchw_side source;
++   struct nchw_side destination;
++
++   bool masked;
++};
++
+ #define THAMES_MAX_INPUTS 2u
+ 
+ struct thames_operation {
+@@ -72,7 +96,16 @@ struct thames_operation {
+    unsigned input_count;
+    unsigned output_idx;
+ 
++   struct thames_shape ifm;
++
+    unsigned scratch_size;
++
++   unsigned constants_slot;
++   unsigned constants_size;
++
++   union {
++      struct thames_nchw nchw;
++   };
+ };
+ 
+ #endif /* THAMES_OPERATION_H */
+-- 
+2.55.0
+

@@ -1,0 +1,109 @@
+From 805fb0ab3773397e4a27605008a2b16679263eae Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 35/59] thames: Add configs for windowed convolution walk
+
+For convolutions with filters of greater dimensions than 1x1, we need to
+slightly modify how we iterate over the weights, and use a completely
+different SE template for the input activation.
+
+For pointwise we iterated input channels as there was just one weight
+per input channel, but now we have 9 (a tap).
+
+Generated-by: LLM
+---
+ .../thames/codegen/thames_conv_config.c       | 64 ++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index e950702..0496b6b 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -104,6 +104,61 @@ build_pointwise_activations_template(__SE_TEMPLATE_v2 *template, const struct th
+    template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
+ }
+ 
++static void
++build_windowed_activations_template(__SE_TEMPLATE_v2 *template,
++                                    const struct thames_operation *operation,
++                                    const struct thames_tensor *input,
++                                    unsigned pixels, unsigned pixel_blocks)
++{
++   const struct thames_conv *conv = &operation->conv;
++   const unsigned tail = conv->input_banks * THAMES_CONV_BANK_ROWS - conv->taps;
++   const unsigned row_pitch = thames_tensor_get_row_pitch(input);
++   const unsigned row_extent = pixels + row_pitch;
++   const unsigned lead_extent = row_pitch;
++
++   assert(conv->padding.top == 1u);
++
++   template->ICNT0 = MIN2(THAMES_CONV_MMA_VECTOR, pixels);
++   template->DECIM = __SE_DECIM_OFF;
++   template->ICNT1 = conv->window.width;
++   template->DIM1 = 1;
++   template->ICNT2 = conv->window.height;
++   template->DIM2 = row_pitch;
++   template->ICNT3 = operation->ifm.channels;
++   template->DIM3 = conv->tile_pitch;
++   template->ICNT4 = pixel_blocks;
++   template->DIM4 = THAMES_CONV_MMA_VECTOR;
++   template->ICNT5 = conv->channel_groups;
++
++   template->DECDIM1 = __SE_DECDIM_DIM4;
++   template->DECDIM1SD = __SE_DECDIMSD_DIM2;
++   template->DECDIM1_WIDTH = row_extent;
++   template->INVERSE_DECDIM1_WIDTH = lead_extent;
++
++   template->DECDIM2 = __SE_DECDIM_DIM4;
++   template->DECDIM2SD = __SE_DECDIMSD_DIM1;
++   template->DECDIM2_WIDTH = row_pitch;
++   template->DECDIM2_MODE = __SE_DECDIM2_MODE_HORIZ_ZERO_PAD;
++   template->SPAD_PAD_WIDTH = conv->padding.left;
++
++   if (tail) {
++      template->LEZR = __SE_LEZR_ICNT3;
++      template->LEZR_CNT = tail;
++   }
++
++   template->ELETYPE = __SE_ELETYPE_8BIT;
++   template->VECLEN = __SE_VECLEN_32ELEMS;
++   template->PROMOTE = __SE_PROMOTE_OFF;
++
++   if (input->zero_point == 0)
++      template->FILLVAL = __SE_FILLVAL_ZERO;
++   else
++      template->FILLVAL = __SE_FILLVAL_USER;
++
++   template->DIMFMT = __SE_DIMFMT_6D;
++   template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v2;
++}
++
+ static void
+ build_store_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *operation,
+                      const struct thames_tensor *output, unsigned pixels,
+@@ -292,7 +347,11 @@ build_chunk_configs(struct thames_subgraph *subgraph,
+ 
+    build_weights_template(&configs->weights_template, operation, pixel_blocks);
+ 
+-   build_pointwise_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
++   if (conv->walk == CONV_WALK_POINTWISE) {
++      build_pointwise_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
++   } else {
++      build_windowed_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
++   }
+ 
+    build_store_template(&configs->store_template, operation, output, pixels, pixel_blocks);
+ 
+@@ -316,7 +375,8 @@ thames_conv_build_configs(struct thames_subgraph *subgraph,
+    struct conv_chunk *remainder = &chunks[CONV_CHUNK_REMAINDER];
+    ASSERTED const unsigned plane_pixels = output->shape.height * output->shape.width;
+ 
+-   assert(plane_pixels <= THAMES_CONV_BLOCK_PIXELS || plane_pixels >= 2u * THAMES_CONV_BLOCK_PIXELS);
++   if (conv->walk == CONV_WALK_POINTWISE)
++      assert(plane_pixels <= THAMES_CONV_BLOCK_PIXELS || plane_pixels >= 2u * THAMES_CONV_BLOCK_PIXELS);
+ 
+    build_chunk_configs(subgraph, operation, full, input, output, conv->chunk_pixels);
+ 
+-- 
+2.55.0
+

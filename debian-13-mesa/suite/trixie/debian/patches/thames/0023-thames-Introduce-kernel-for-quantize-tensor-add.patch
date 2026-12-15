@@ -1,0 +1,636 @@
+From cfcdd8942c046894e2f82c1d5903c970480c12ff Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 23/59] thames: Introduce kernel for quantize tensor add
+
+This kernels processes two quantized int8 tensors element per element
+and adds them in the quantization space of the output tensor.
+
+Like always, the structure of the loop is determined by how many
+operations we can do at a time with the vector instructions.
+
+We use one SE for each input, and a SA for the output addresses.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_add.c       | 387 ++++++++++++++++++
+ .../drivers/thames/codegen/thames_codegen.h   |   4 +
+ .../drivers/thames/codegen/thames_emit.h      |   2 +
+ .../drivers/thames/codegen/thames_graph.c     |   1 +
+ .../drivers/thames/codegen/thames_units.c     |  27 ++
+ .../drivers/thames/codegen/thames_units.h     |  70 ++++
+ src/gallium/drivers/thames/meson.build        |   1 +
+ src/gallium/drivers/thames/thames_lower.c     |   2 +
+ src/gallium/drivers/thames/thames_operation.h |   1 +
+ 9 files changed, 495 insertions(+)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_units.c
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_units.h
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_add.c b/src/gallium/drivers/thames/codegen/thames_add.c
+index 687d8f7..f6aebe8 100644
+--- a/src/gallium/drivers/thames/codegen/thames_add.c
++++ b/src/gallium/drivers/thames/codegen/thames_add.c
+@@ -5,16 +5,84 @@
+ 
+ #include <assert.h>
+ #include <math.h>
++#include <stdalign.h>
++#include <string.h>
+ 
+ #include "util/macros.h"
+ 
++#include "c7x_strm.h"
+ #include "thames_codegen.h"
++#include "thames_emit.h"
++#include "thames_kernel_buffer.h"
++#include "thames_units.h"
++
++#include "asm/assembler.h"
++
++#define ADD_REG_LOOP_COUNT              A0
++#define ADD_REG_INPUT0_BASE             A2
++#define ADD_REG_INPUT1_BASE             A7
++#define ADD_REG_STORE_BASE              D4
++#define ADD_REG_GROUP0_CONTROL          VB0
++#define ADD_REG_GROUP1_CONTROL          VB1
++#define ADD_REG_GROUP2_CONTROL          VB2
++#define ADD_REG_GROUP3_CONTROL          VB3
++#define ADD_REG_MULTIPLIER0             VB4
++#define ADD_REG_MULTIPLIER1             VB5
++#define ADD_REG_BIAS                    VB6
++#define ADD_REG_CLAMP_CEILING           VB7
++#define ADD_REG_GROUP0_PRODUCT0         VB8
++#define ADD_REG_GROUP1_PRODUCT0         VB9
++#define ADD_REG_GROUP2_PRODUCT0         VB10
++#define ADD_REG_GROUP3_PRODUCT0         VB11
++#define ADD_REG_BIASED_PRODUCT1         VB12
++#define ADD_REG_RESULT                  VB13
++#define ADD_REG_SIGN_FLIP               VBL2
++#define ADD_REG_CLAMP_FLOOR             VBL3
++#define ADD_REG_GROUP0_SUM              VBL4
++#define ADD_REG_GROUP1_SUM              VBL5
++#define ADD_REG_GROUP2_SUM              VBL6
++#define ADD_REG_GROUP3_SUM              VBL7
++#define ADD_REG_INPUT0_UNSIGNED         VBM0
++#define ADD_REG_INPUT1_UNSIGNED         VBM1
++#define ADD_REG_EVEN_GROUP_INPUT0_WORDS VBM2
++#define ADD_REG_EVEN_GROUP_INPUT1_WORDS VBM3
++#define ADD_REG_ODD_GROUP_INPUT0_WORDS  VBM4
++#define ADD_REG_ODD_GROUP_INPUT1_WORDS  VBM5
++#define ADD_REG_EVEN_GROUP_PRODUCT1     VBM6
++#define ADD_REG_ODD_GROUP_PRODUCT1      VBM7
+ 
+ #define ADD_FRACTION_BITS  16u
+ #define ADD_FACTOR_UNITY   (1 << (ADD_FRACTION_BITS / 2))
+ #define ADD_ROUNDING_STEP  4
+ #define ADD_ROUNDING_SCALE ((1 << ADD_FRACTION_BITS) / ADD_ROUNDING_STEP)
+ 
++#define ADD_SIGN_FLIP   0x80808080u
++#define ADD_SIGN_OFFSET 128
++
++#define ADD_ZERO_LANE 0x40u
++
++#define ADD_LOOP_CYCLES          8u
++#define ADD_ITERATIONS_IN_FLIGHT 4u
++
++#define ADD_STEADY_START_WORD 4u
++#define ADD_STEADY_WORDS      44u
++
++#define ADD_CONSTANTS_ALIGN THAMES_VECTOR_SIZE
++
++_Static_assert(sizeof(__SA_TEMPLATE_v1) == 2u * THAMES_VECTOR_SIZE, "");
++_Static_assert(sizeof(__SE_TEMPLATE_v1) == 2u * THAMES_VECTOR_SIZE, "");
++
++struct add_constants {
++   alignas(ADD_CONSTANTS_ALIGN) uint8_t control[ADD_GROUPS][THAMES_VECTOR_SIZE];
++   int32_t multiplier[ADD_INPUTS][ADD_GROUP_ELEMENTS];
++   int32_t bias[ADD_GROUP_ELEMENTS];
++
++   alignas(ADD_CONSTANTS_ALIGN) __SA_TEMPLATE_v1 store_template;
++   __SE_TEMPLATE_v1 input_template;
++};
++
++#define ADD_CONSTANTS_OFFSET(field) ((uint32_t)offsetof(struct add_constants, field))
++
+ static int32_t
+ calc_stepped_quotient(double real, int32_t m2)
+ {
+@@ -76,3 +144,322 @@ thames_add_calc_quant(struct thames_add *add,
+    add->multiplier[coarse_input] = ADD_FACTOR_UNITY * m2;
+    add->bias = calc_stepped_quotient(bias, m2) * m2;
+ }
++
++static void
++emit_constant_loads(struct thames_emitter *emitter)
++{
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(control[0]), ADD_REG_GROUP0_CONTROL));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(control[1]), ADD_REG_GROUP1_CONTROL));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(control[2]), ADD_REG_GROUP2_CONTROL));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(control[3]), ADD_REG_GROUP3_CONTROL));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(multiplier[0]), ADD_REG_MULTIPLIER0));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(multiplier[1]), ADD_REG_MULTIPLIER1));
++   EMIT(VLD32B(D1, THAMES_UNITS_REG_CONFIGS_BASE, ADD_CONSTANTS_OFFSET(bias), ADD_REG_BIAS));
++
++   EMIT(VMVK32(L2, ADD_SIGN_FLIP, ADD_REG_SIGN_FLIP));
++   EMIT(VMVK32(L2, (uint32_t)INT8_MIN, ADD_REG_CLAMP_FLOOR));
++   EMIT(VMVK32(L2, (uint32_t)INT8_MAX, ADD_REG_CLAMP_CEILING));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++}
++
++static void
++emit_cycle(struct thames_emitter *emitter, unsigned cycle, unsigned iterations)
++{
++   assert(cycle < ADD_LOOP_CYCLES);
++
++   switch (cycle) {
++   case 0:
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VPERM(C2, ADD_REG_GROUP3_CONTROL, ADD_REG_INPUT1_UNSIGNED, ADD_REG_ODD_GROUP_INPUT1_WORDS, 1u));
++         EMIT(VMPYWW(N2, ADD_REG_ODD_GROUP_INPUT1_WORDS, ADD_REG_MULTIPLIER1, ADD_REG_ODD_GROUP_PRODUCT1, 1u));
++      }
++      if (iterations & BITFIELD_BIT(3)) {
++         EMIT(VADDW(M2, ADD_REG_ODD_GROUP_PRODUCT1, ADD_REG_BIAS, ADD_REG_BIASED_PRODUCT1, 1u));
++         EMIT(VSHRRW_I(L2, ADD_REG_GROUP2_SUM, ADD_FRACTION_BITS, ADD_REG_GROUP2_SUM, 1u));
++         EMIT(VMINW(S2, ADD_REG_GROUP1_SUM, ADD_REG_CLAMP_CEILING, ADD_REG_GROUP1_SUM, 1u));
++         EMIT(VSTWSVPACKB(D2, ADD_REG_RESULT, ADD_REG_STORE_BASE, 1u));
++      }
++      break;
++   case 1:
++      if (iterations & BITFIELD_BIT(1)) {
++         EMIT(VPERM(C2, ADD_REG_GROUP0_CONTROL, ADD_REG_INPUT0_UNSIGNED, ADD_REG_EVEN_GROUP_INPUT0_WORDS, 1u));
++         EMIT(VXORW(S2, SE1PP, ADD_REG_SIGN_FLIP, ADD_REG_INPUT1_UNSIGNED, 1u));
++      }
++      if (iterations & BITFIELD_BIT(2))
++         EMIT(VMPYWW(N2, ADD_REG_EVEN_GROUP_INPUT0_WORDS, ADD_REG_MULTIPLIER0, ADD_REG_GROUP2_PRODUCT0, 1u));
++      if (iterations & BITFIELD_BIT(3)) {
++         EMIT(VADDW(M2, ADD_REG_BIASED_PRODUCT1, ADD_REG_GROUP3_PRODUCT0, ADD_REG_GROUP3_SUM, 1u));
++         EMIT(VMAXW(L2, ADD_REG_GROUP1_SUM, ADD_REG_CLAMP_FLOOR, ADD_REG_RESULT, 1u));
++      }
++      break;
++   case 2:
++      if (iterations & BITFIELD_BIT(1))
++         EMIT(VPERM(C2, ADD_REG_GROUP0_CONTROL, ADD_REG_INPUT1_UNSIGNED, ADD_REG_EVEN_GROUP_INPUT1_WORDS, 1u));
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VMPYWW(N2, ADD_REG_EVEN_GROUP_INPUT1_WORDS, ADD_REG_MULTIPLIER1, ADD_REG_EVEN_GROUP_PRODUCT1, 1u));
++         EMIT(VADDW(M2, ADD_REG_EVEN_GROUP_PRODUCT1, ADD_REG_BIAS, ADD_REG_BIASED_PRODUCT1, 1u));
++      }
++      if (iterations & BITFIELD_BIT(3)) {
++         EMIT(VSHRRW_I(L2, ADD_REG_GROUP3_SUM, ADD_FRACTION_BITS, ADD_REG_GROUP3_SUM, 1u));
++         EMIT(VMINW(S2, ADD_REG_GROUP2_SUM, ADD_REG_CLAMP_CEILING, ADD_REG_GROUP2_SUM, 1u));
++         EMIT(VSTWSVPACKB(D2, ADD_REG_RESULT, ADD_REG_STORE_BASE, 1u));
++      }
++      break;
++   case 3:
++      if (iterations & BITFIELD_BIT(1))
++         EMIT(VPERM(C2, ADD_REG_GROUP1_CONTROL, ADD_REG_INPUT0_UNSIGNED, ADD_REG_ODD_GROUP_INPUT0_WORDS, 1u));
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VMPYWW(N2, ADD_REG_ODD_GROUP_INPUT0_WORDS, ADD_REG_MULTIPLIER0, ADD_REG_GROUP3_PRODUCT0, 1u));
++         EMIT(VADDW(M2, ADD_REG_BIASED_PRODUCT1, ADD_REG_GROUP0_PRODUCT0, ADD_REG_GROUP0_SUM, 1u));
++      }
++      if (iterations & BITFIELD_BIT(3))
++         EMIT(VMAXW(L2, ADD_REG_GROUP2_SUM, ADD_REG_CLAMP_FLOOR, ADD_REG_RESULT, 1u));
++      break;
++   case 4:
++      if (iterations & BITFIELD_BIT(1))
++         EMIT(VPERM(C2, ADD_REG_GROUP1_CONTROL, ADD_REG_INPUT1_UNSIGNED, ADD_REG_ODD_GROUP_INPUT1_WORDS, 1u));
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VMPYWW(N2, ADD_REG_ODD_GROUP_INPUT1_WORDS, ADD_REG_MULTIPLIER1, ADD_REG_ODD_GROUP_PRODUCT1, 1u));
++         EMIT(VADDW(M2, ADD_REG_ODD_GROUP_PRODUCT1, ADD_REG_BIAS, ADD_REG_BIASED_PRODUCT1, 1u));
++         EMIT(VSHRRW_I(L2, ADD_REG_GROUP0_SUM, ADD_FRACTION_BITS, ADD_REG_GROUP0_SUM, 1u));
++      }
++      if (iterations & BITFIELD_BIT(3)) {
++         EMIT(VMINW(S2, ADD_REG_GROUP3_SUM, ADD_REG_CLAMP_CEILING, ADD_REG_GROUP3_SUM, 1u));
++         EMIT(VSTWSVPACKB(D2, ADD_REG_RESULT, ADD_REG_STORE_BASE, 1u));
++      }
++      break;
++   case 5:
++      if (iterations & BITFIELD_BIT(1)) {
++         EMIT(VPERM(C2, ADD_REG_GROUP2_CONTROL, ADD_REG_INPUT0_UNSIGNED, ADD_REG_EVEN_GROUP_INPUT0_WORDS, 1u));
++         EMIT(VMPYWW(N2, ADD_REG_EVEN_GROUP_INPUT0_WORDS, ADD_REG_MULTIPLIER0, ADD_REG_GROUP0_PRODUCT0, 1u));
++      }
++      if (iterations & BITFIELD_BIT(2))
++         EMIT(VADDW(M2, ADD_REG_BIASED_PRODUCT1, ADD_REG_GROUP1_PRODUCT0, ADD_REG_GROUP1_SUM, 1u));
++      if (iterations & BITFIELD_BIT(3))
++         EMIT(VMAXW(L2, ADD_REG_GROUP3_SUM, ADD_REG_CLAMP_FLOOR, ADD_REG_RESULT, 1u));
++      break;
++   case 6:
++      if (iterations & BITFIELD_BIT(1)) {
++         EMIT(VPERM(C2, ADD_REG_GROUP2_CONTROL, ADD_REG_INPUT1_UNSIGNED, ADD_REG_EVEN_GROUP_INPUT1_WORDS, 1u));
++         EMIT(VMPYWW(N2, ADD_REG_EVEN_GROUP_INPUT1_WORDS, ADD_REG_MULTIPLIER1, ADD_REG_EVEN_GROUP_PRODUCT1, 1u));
++      }
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VADDW(M2, ADD_REG_EVEN_GROUP_PRODUCT1, ADD_REG_BIAS, ADD_REG_BIASED_PRODUCT1, 1u));
++         EMIT(VSHRRW_I(L2, ADD_REG_GROUP1_SUM, ADD_FRACTION_BITS, ADD_REG_GROUP1_SUM, 1u));
++         EMIT(VMINW(S2, ADD_REG_GROUP0_SUM, ADD_REG_CLAMP_CEILING, ADD_REG_GROUP0_SUM, 1u));
++      }
++      if (iterations & BITFIELD_BIT(3))
++         EMIT(VSTWSVPACKB(D2, ADD_REG_RESULT, ADD_REG_STORE_BASE, 1u));
++      break;
++   case 7:
++      if (iterations & BITFIELD_BIT(0))
++         EMIT(VXORW(S2, SE0PP, ADD_REG_SIGN_FLIP, ADD_REG_INPUT0_UNSIGNED, 1u));
++      if (iterations & BITFIELD_BIT(1)) {
++         EMIT(VPERM(C2, ADD_REG_GROUP3_CONTROL, ADD_REG_INPUT0_UNSIGNED, ADD_REG_ODD_GROUP_INPUT0_WORDS, 1u));
++         EMIT(VMPYWW(N2, ADD_REG_ODD_GROUP_INPUT0_WORDS, ADD_REG_MULTIPLIER0, ADD_REG_GROUP1_PRODUCT0, 1u));
++      }
++      if (iterations & BITFIELD_BIT(2)) {
++         EMIT(VADDW(M2, ADD_REG_BIASED_PRODUCT1, ADD_REG_GROUP2_PRODUCT0, ADD_REG_GROUP2_SUM, 1u));
++         EMIT(VMAXW(L2, ADD_REG_GROUP0_SUM, ADD_REG_CLAMP_FLOOR, ADD_REG_RESULT, 1u));
++      }
++      break;
++   }
++}
++
++static void
++close_packet(struct thames_emitter *emitter)
++{
++   struct packet_state *packet = &emitter->packet;
++
++   if (!packet->count)
++      return;
++
++   packet->slots[packet->count - 1].packet_continue = 0;
++   packet_flush(packet, emitter->buf);
++}
++
++static void
++emit_loop_packets(struct thames_emitter *emitter, unsigned iterations)
++{
++   for (unsigned cycle = 0; cycle < ADD_LOOP_CYCLES; cycle++) {
++      emit_cycle(emitter, cycle, iterations);
++      close_packet(emitter);
++   }
++}
++
++static void
++emit_ramp(struct thames_emitter *emitter)
++{
++   for (unsigned started = 1; started < ADD_ITERATIONS_IN_FLIGHT; started++)
++      emit_loop_packets(emitter, BITFIELD_MASK(started));
++}
++
++static void
++emit_steady(struct thames_emitter *emitter)
++{
++   const unsigned last_cycle = ADD_LOOP_CYCLES - 1u;
++   const unsigned iterations = BITFIELD_MASK(ADD_ITERATIONS_IN_FLIGHT);
++   unsigned loop;
++
++   while (thames_emit_position(emitter) % THAMES_EMIT_FETCH_PACKET_WORDS != ADD_STEADY_START_WORD)
++      thames_emit_nop(emitter, 1u);
++
++   loop = thames_emit_position(emitter);
++
++   EMIT(ADDW_I(D1, ADD_REG_LOOP_COUNT, (-1), ADD_REG_LOOP_COUNT, 1u));
++   for (unsigned cycle = 0; cycle < last_cycle; cycle++) {
++      emit_cycle(emitter, cycle, iterations);
++      close_packet(emitter);
++   }
++
++   emit_cycle(emitter, last_cycle, iterations);
++   EMIT(B_P(PRED(ADD_REG_LOOP_COUNT), B1, 0, 0u));
++   thames_emit_patch_branch(emitter, thames_emit_position(emitter) - 1, loop);
++
++   assert(thames_emit_position(emitter) - loop == ADD_STEADY_WORDS);
++}
++
++static void
++emit_drain(struct thames_emitter *emitter)
++{
++   for (unsigned finished = 1; finished < ADD_ITERATIONS_IN_FLIGHT; finished++)
++      emit_loop_packets(emitter, BITFIELD_RANGE(finished, ADD_ITERATIONS_IN_FLIGHT - finished));
++}
++
++static void
++emit_add(struct thames_emitter *emitter, const struct thames_subgraph *subgraph,
++         const struct thames_operation *operation,
++         const struct thames_tensor *input0,
++         const struct thames_tensor *input1,
++         const struct thames_tensor *output)
++{
++   const struct thames_add *add = &operation->add;
++   const uint32_t template_offset = ADD_CONSTANTS_OFFSET(input_template);
++   const unsigned trips = operation->ofm.channels * add->plane_trips;
++   const unsigned steady_passes = trips - (ADD_ITERATIONS_IN_FLIGHT - 1u);
++
++   assert(trips >= ADD_ITERATIONS_IN_FLIGHT);
++
++   EMIT(ADDD_I(D1, THAMES_REG_CONSTANTS_BASE, emitter->constants_slot, THAMES_UNITS_REG_CONFIGS_BASE));
++   THAMES_EMIT_ADDRESS_RANGE_BASE(ADD_REG_INPUT0_BASE, &input0->address_range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(ADD_REG_INPUT1_BASE, &input1->address_range);
++   THAMES_EMIT_ADDRESS_RANGE_BASE(ADD_REG_STORE_BASE, &output->address_range);
++
++   emit_constant_loads(emitter);
++
++   thames_units_open_store(emitter, ADD_CONSTANTS_OFFSET(store_template));
++   THAMES_UNITS_OPEN_SE0(template_offset, ADD_REG_INPUT0_BASE);
++   THAMES_UNITS_OPEN_SE1(template_offset, ADD_REG_INPUT1_BASE);
++
++   EMIT(MVKU32(L1, steady_passes, ADD_REG_LOOP_COUNT));
++
++   emit_ramp(emitter);
++   emit_steady(emitter);
++   emit_drain(emitter);
++
++   EMIT(SACLOSE(C2, 0u));
++   EMIT(SECLOSE(D2, 0u));
++   EMIT(SECLOSE(D2, 1u));
++}
++
++static void
++broadcast(int32_t lanes[ADD_GROUP_ELEMENTS], int32_t value)
++{
++   for (unsigned i = 0; i < ADD_GROUP_ELEMENTS; i++)
++      lanes[i] = value;
++}
++
++static void
++build_group_control(uint8_t control[THAMES_VECTOR_SIZE], unsigned group)
++{
++   memset(control, ADD_ZERO_LANE, THAMES_VECTOR_SIZE);
++
++   for (unsigned i = 0; i < ADD_GROUP_ELEMENTS; i++)
++      control[i * sizeof(int32_t)] = group * ADD_GROUP_ELEMENTS + i;
++}
++
++static void
++build_plane_template(__SA_TEMPLATE_v1 *template, const struct thames_operation *operation, __SA_VECLEN veclen)
++{
++   const struct thames_add *add = &operation->add;
++
++   template->ICNT0 = add->plane_walk;
++   template->ICNT1 = operation->ofm.channels;
++   template->DIM1 = add->plane_stride;
++   template->ICNT2 = 1;
++   template->ICNT3 = 1;
++   template->ICNT4 = 1;
++   template->ICNT5 = 1;
++   template->VECLEN = veclen;
++   template->DIMFMT = __SA_DIMFMT_2D;
++}
++
++static void
++build_input_template(__SE_TEMPLATE_v1 *template, const struct thames_operation *operation)
++{
++   const struct thames_add *add = &operation->add;
++
++   template->ICNT0 = add->plane_walk;
++   template->ICNT1 = operation->ofm.channels;
++   template->DIM1 = add->plane_stride;
++   template->ICNT2 = 1;
++   template->ICNT3 = 1;
++   template->ICNT4 = 1;
++   template->ICNT5 = 1;
++   template->ELETYPE = __SE_ELETYPE_8BIT;
++   template->VECLEN = __SE_VECLEN_32ELEMS;
++   template->DIMFMT = __SE_DIMFMT_2D;
++   template->TEMPLATE_FMT = __SE_TEMPLATE_FMT_v1;
++}
++
++static void
++build_constants(struct thames_subgraph *subgraph, struct thames_operation *operation)
++{
++   struct thames_add *add = &operation->add;
++   const int32_t sign_correction = ADD_SIGN_OFFSET * (add->multiplier[0] + add->multiplier[1]);
++   struct add_constants *constants;
++   uint8_t *data;
++
++   operation->constants_size = sizeof(*constants);
++   operation->constants_slot = thames_allocate_constants(subgraph, operation->constants_size, ADD_CONSTANTS_ALIGN);
++
++   data = subgraph->constants_data + operation->constants_slot;
++   constants = (struct add_constants *)data;
++
++   for (unsigned i = 0; i < ADD_GROUPS; i++)
++      build_group_control(constants->control[i], i);
++
++   for (unsigned i = 0; i < ADD_INPUTS; i++)
++      broadcast(constants->multiplier[i], add->multiplier[i]);
++   broadcast(constants->bias, add->bias - sign_correction);
++
++   build_plane_template(&constants->store_template, operation, __SA_VECLEN_8ELEMS);
++   build_input_template(&constants->input_template, operation);
++}
++
++void
++thames_compile_add(struct thames_subgraph *subgraph,
++                   struct thames_operation *operation,
++                   struct thames_kernel_buffer *kernel)
++{
++   const struct thames_tensor *input0;
++   const struct thames_tensor *input1;
++   const struct thames_tensor *output;
++   struct thames_emitter emitter = {0};
++
++   input0 = thames_find_tensor(subgraph, operation->input_idx[0]);
++   input1 = thames_find_tensor(subgraph, operation->input_idx[1]);
++   output = thames_find_tensor(subgraph, operation->output_idx);
++
++   assert(input0 && input1 && output);
++   assert(!thames_tensor_is_host_edge(subgraph, input0));
++   assert(!thames_tensor_is_host_edge(subgraph, input1));
++   assert(!thames_tensor_is_host_edge(subgraph, output));
++
++   build_constants(subgraph, operation);
++
++   emitter.buf = kernel;
++   emitter.constants_slot = operation->constants_slot;
++
++   emit_add(&emitter, subgraph, operation, input0, input1, output);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 3c5f19e..913139b 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -60,6 +60,10 @@ void thames_add_calc_quant(struct thames_add *add,
+ 
+ bool thames_nchw_is_rgb(const struct thames_operation *operation);
+ 
++void thames_compile_add(struct thames_subgraph *subgraph,
++                        struct thames_operation *operation,
++                        struct thames_kernel_buffer *kernel);
++
+ void thames_compile_nchw(struct thames_subgraph *subgraph,
+                          struct thames_operation *operation,
+                          struct thames_kernel_buffer *kernel);
+diff --git a/src/gallium/drivers/thames/codegen/thames_emit.h b/src/gallium/drivers/thames/codegen/thames_emit.h
+index 87b98c2..842f8d8 100644
+--- a/src/gallium/drivers/thames/codegen/thames_emit.h
++++ b/src/gallium/drivers/thames/codegen/thames_emit.h
+@@ -19,6 +19,8 @@
+ #define THAMES_EMIT_DELAY_LOAD 5u
+ #define THAMES_EMIT_DELAY_ALU  1u
+ 
++#define THAMES_EMIT_FETCH_PACKET_WORDS 16u
++
+ struct thames_emitter {
+    struct thames_kernel_buffer *buf;
+    struct packet_state packet;
+diff --git a/src/gallium/drivers/thames/codegen/thames_graph.c b/src/gallium/drivers/thames/codegen/thames_graph.c
+index 523bc24..57fb9ff 100644
+--- a/src/gallium/drivers/thames/codegen/thames_graph.c
++++ b/src/gallium/drivers/thames/codegen/thames_graph.c
+@@ -159,6 +159,7 @@ thames_compile_graph(struct thames_subgraph *subgraph)
+       status_offset = operations_offset + index * (unsigned)sizeof(struct thames_status_operation);
+       switch (operation->type) {
+       case THAMES_OPERATION_TYPE_ADD:
++         thames_compile_add(subgraph, operation, kernel);
+          break;
+ 
+       case THAMES_OPERATION_TYPE_TO_NCHW:
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.c b/src/gallium/drivers/thames/codegen/thames_units.c
+new file mode 100644
+index 0000000..14ce5aa
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_units.c
+@@ -0,0 +1,27 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "thames_units.h"
++
++void
++thames_units_load_config(struct thames_emitter *emitter, uint32_t offset)
++{
++   const uint32_t high_offset = offset + THAMES_UNITS_CONFIG_HALF;
++
++   EMIT(VLD4D(D1, THAMES_UNITS_REG_CONFIGS_BASE, high_offset, THAMES_UNITS_REG_HALF_HIGH));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++   EMIT(VLD4D(D1, THAMES_UNITS_REG_CONFIGS_BASE, offset, THAMES_UNITS_REG_HALF_LOW));
++   thames_emit_nop(emitter, THAMES_EMIT_DELAY_LOAD);
++}
++
++void
++thames_units_open_store(struct thames_emitter *emitter, uint32_t offset)
++{
++   thames_units_load_config(emitter, offset);
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_SA0_TEMPLATE_HIGH));
++   EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_SA0_TEMPLATE_LOW));
++   EMIT(SAOPEN(C2, THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL, 0u));
++   thames_emit_nop(emitter, THAMES_UNITS_DELAY_SAOPEN);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.h b/src/gallium/drivers/thames/codegen/thames_units.h
+new file mode 100644
+index 0000000..8251b9b
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_units.h
+@@ -0,0 +1,70 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef THAMES_UNITS_H
++#define THAMES_UNITS_H
++
++#include <stdint.h>
++
++#include "thames_emit.h"
++
++#include "asm/assembler.h"
++
++#define THAMES_UNITS_REG_CONFIGS_BASE D0
++
++#define THAMES_UNITS_REG_STREAM_ADDRESS A0
++#define THAMES_UNITS_REG_SE0_BASE       BM3
++#define THAMES_UNITS_REG_SE1_BASE       BM4
++
++#define THAMES_UNITS_REG_HALF_HIGH VBM0
++#define THAMES_UNITS_REG_HALF_LOW  VBM1
++
++#define THAMES_UNITS_REG_SA0_TEMPLATE_LOW       CUCR0
++#define THAMES_UNITS_REG_SA0_TEMPLATE_HIGH      CUCR1
++#define THAMES_UNITS_REG_SA0_TEMPLATE_CONTROL   CUCR1_CUCR0
++#define THAMES_UNITS_REG_SE_TEMPLATE_LOW        CUCR2
++#define THAMES_UNITS_REG_SE_TEMPLATE_HIGH       CUCR3
++#define THAMES_UNITS_REG_SE_TEMPLATE_CONTROL    CUCR3_CUCR2
++
++#define THAMES_UNITS_CONFIG_HALF 32u
++
++#define THAMES_UNITS_DELAY_OPEN_FIRST  9u
++#define THAMES_UNITS_DELAY_OPEN_SECOND 7u
++
++#define THAMES_UNITS_DELAY_SAOPEN 3u
++
++#define THAMES_UNITS_OPEN_SE0(offset, cursor)                                                  \
++   do {                                                                                        \
++      thames_units_load_config(emitter, offset);                                               \
++      EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_SE_TEMPLATE_HIGH));            \
++      EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_SE_TEMPLATE_LOW));              \
++      EMIT(ADDD_I(D1, cursor, 0x0u, THAMES_UNITS_REG_STREAM_ADDRESS));                         \
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);                                         \
++      EMIT(MV(L2X, THAMES_UNITS_REG_STREAM_ADDRESS, THAMES_UNITS_REG_SE0_BASE));               \
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);                                         \
++      EMIT(SEOPEN(C2, THAMES_UNITS_REG_SE0_BASE, 0x0u, THAMES_UNITS_REG_SE_TEMPLATE_CONTROL)); \
++      thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_FIRST);                                 \
++      thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_SECOND);                                \
++   } while (0)
++
++#define THAMES_UNITS_OPEN_SE1(offset, cursor)                                                  \
++   do {                                                                                        \
++      thames_units_load_config(emitter, offset);                                               \
++      EMIT(MVC(C2, THAMES_UNITS_REG_HALF_HIGH, THAMES_UNITS_REG_SE_TEMPLATE_HIGH));            \
++      EMIT(MVC(C2, THAMES_UNITS_REG_HALF_LOW, THAMES_UNITS_REG_SE_TEMPLATE_LOW));              \
++      EMIT(ADDD_I(D1, cursor, 0x0u, THAMES_UNITS_REG_STREAM_ADDRESS));                         \
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);                                         \
++      EMIT(MV(L2X, THAMES_UNITS_REG_STREAM_ADDRESS, THAMES_UNITS_REG_SE1_BASE));               \
++      thames_emit_nop(emitter, THAMES_EMIT_DELAY_ALU);                                         \
++      EMIT(SEOPEN(C2, THAMES_UNITS_REG_SE1_BASE, 0x1u, THAMES_UNITS_REG_SE_TEMPLATE_CONTROL)); \
++      thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_FIRST);                                 \
++      thames_emit_nop(emitter, THAMES_UNITS_DELAY_OPEN_SECOND);                                \
++   } while (0)
++
++void thames_units_load_config(struct thames_emitter *emitter, uint32_t offset);
++
++void thames_units_open_store(struct thames_emitter *emitter, uint32_t offset);
++
++#endif /* THAMES_UNITS_H */
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 6d8bc40..75792a4 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -6,6 +6,7 @@ files_thames = files(
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+   'codegen/thames_nchw_rgb.c',
++  'codegen/thames_units.c',
+   'thames_arena.c',
+   'thames_device.c',
+   'thames_fault.c',
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index a52748f..f244e61 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -245,6 +245,7 @@ lower_conversion(struct thames_subgraph *subgraph,
+    nchw_tensor = thames_find_tensor(subgraph, nchw_idx);
+ 
+    conversion.ifm = thames_find_tensor(subgraph, input)->shape;
++   conversion.ofm = thames_find_tensor(subgraph, output)->shape;
+ 
+    if (thames_nchw_is_rgb(&conversion))
+       calc_rgb_shape(&conversion, nhwc_tensor, nchw_tensor);
+@@ -318,6 +319,7 @@ lower_add(struct thames_subgraph *subgraph,
+    assert(input1->shape.channels == output->shape.channels);
+ 
+    operation.ifm = input0->shape;
++   operation.ofm = output->shape;
+ 
+    plane_size = output->shape.height * output->shape.width;
+    assert(plane_size != 0 && output->shape.channels != 0);
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index b0b11a5..bfea0a0 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -122,6 +122,7 @@ struct thames_operation {
+    unsigned output_idx;
+ 
+    struct thames_shape ifm;
++   struct thames_shape ofm;
+ 
+    unsigned scratch_size;
+ 
+-- 
+2.55.0
+

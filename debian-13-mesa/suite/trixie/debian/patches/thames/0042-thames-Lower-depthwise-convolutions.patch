@@ -1,0 +1,294 @@
+From e2162a776cc75d12c77a81b1136ea001d5ecbcac Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 42/59] thames: Lower depthwise convolutions
+
+Similar to dense convolutions, with a single walk for both strided and
+unstrided.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_codegen.h   | 31 ++++++++
+ .../thames/codegen/thames_dw_schedule.c       | 70 +++++++++++++++++++
+ src/gallium/drivers/thames/meson.build        |  1 +
+ src/gallium/drivers/thames/thames_device.c    |  1 +
+ src/gallium/drivers/thames/thames_device.h    |  1 +
+ src/gallium/drivers/thames/thames_lower.c     | 49 ++++++++++++-
+ src/gallium/drivers/thames/thames_ml.c        |  2 +-
+ src/gallium/drivers/thames/thames_operation.h |  4 ++
+ 8 files changed, 157 insertions(+), 2 deletions(-)
+ create mode 100644 src/gallium/drivers/thames/codegen/thames_dw_schedule.c
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_codegen.h b/src/gallium/drivers/thames/codegen/thames_codegen.h
+index 71494ae..0d0eaf2 100644
+--- a/src/gallium/drivers/thames/codegen/thames_codegen.h
++++ b/src/gallium/drivers/thames/codegen/thames_codegen.h
+@@ -20,6 +20,8 @@ struct thames_emitter;
+ 
+ #define THAMES_CONV_BLOCK_PIXELS THAMES_CONV_MMA_VECTOR
+ 
++#define THAMES_DW_MMA_VECTOR 32u
++
+ #define ADD_GROUP_ELEMENTS 8u
+ 
+ #define ADD_GROUPS 4u
+@@ -28,6 +30,30 @@ struct thames_emitter;
+ 
+ #define NCHW_EDGE THAMES_VECTOR_SIZE
+ 
++static inline unsigned
++dw_calc_border_top(const struct thames_operation *operation)
++{
++   return operation->conv.window.height / 2u;
++}
++
++static inline unsigned
++dw_calc_border_left(const struct thames_operation *operation)
++{
++   return operation->conv.window.width / 2u;
++}
++
++static inline unsigned
++dw_calc_border_right(const struct thames_operation *operation)
++{
++   return operation->conv.window.width / 2u;
++}
++
++static inline unsigned
++dw_calc_padded_width(const struct thames_operation *operation)
++{
++   return operation->ifm.width + dw_calc_border_left(operation) + dw_calc_border_right(operation);
++}
++
+ static inline unsigned
+ nchw_calc_final_step(unsigned length, unsigned trips)
+ {
+@@ -63,6 +89,11 @@ bool thames_conv_schedule(const struct thames_core_info *core_info,
+                           const struct thames_tensor *input,
+                           const struct thames_tensor *output);
+ 
++bool thames_dw_schedule(const struct thames_core_info *core_info,
++                        struct thames_operation *operation,
++                        const struct thames_tensor *input,
++                        const struct thames_tensor *output);
++
+ void thames_conv_build_coefs(struct thames_subgraph *subgraph,
+                              struct thames_operation *operation,
+                              const struct thames_tensor *input,
+diff --git a/src/gallium/drivers/thames/codegen/thames_dw_schedule.c b/src/gallium/drivers/thames/codegen/thames_dw_schedule.c
+new file mode 100644
+index 0000000..63dde82
+--- /dev/null
++++ b/src/gallium/drivers/thames/codegen/thames_dw_schedule.c
+@@ -0,0 +1,70 @@
++/*
++ * Copyright (c) 2025 Texas Instruments Incorporated - https://www.ti.com/
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <stdint.h>
++
++#include "util/macros.h"
++
++#include "../thames_ml.h"
++#include "thames_codegen.h"
++
++#define THAMES_DW_TILE_ALIGN 128u
++#define THAMES_DW_TILE_GUARD 128u
++
++static bool
++dw_choose_chunk_channels(struct thames_operation *operation, unsigned plane_pixels,
++                         unsigned padded_width, unsigned tile_budget)
++{
++   const unsigned channels = operation->ofm.channels;
++   unsigned chunk;
++
++   if (padded_width > THAMES_DW_MMA_VECTOR) {
++      operation->conv.chunk_channels = 4u;
++      return true;
++   }
++
++   for (chunk = channels; chunk >= 1u; chunk--) {
++      const bool divides = channels % chunk == 0u;
++      const uint64_t staged = (uint64_t)chunk * plane_pixels + THAMES_DW_TILE_GUARD;
++
++      if (divides && staged <= tile_budget) {
++         operation->conv.chunk_channels = chunk;
++         return true;
++      }
++   }
++
++   return false;
++}
++
++bool
++thames_dw_schedule(const struct thames_core_info *core_info,
++                   struct thames_operation *operation,
++                   const struct thames_tensor *input,
++                   const struct thames_tensor *output)
++{
++   struct thames_conv *conv = &operation->conv;
++   const unsigned input_plane = input->shape.height * input->shape.width;
++   const unsigned padded_width = dw_calc_padded_width(operation);
++   unsigned input_tile;
++   unsigned lead;
++   unsigned tile_size;
++
++   if (!dw_choose_chunk_channels(operation, input_plane, padded_width, core_info->dw_tile_budget))
++      return false;
++
++   if (operation->ofm.channels % conv->chunk_channels != 0u) {
++      DBG("convolution: depthwise channels %u are not a multiple of the chunk's %u\n",
++          operation->ofm.channels, conv->chunk_channels);
++      return false;
++   }
++
++   input_tile = input_plane * conv->chunk_channels + THAMES_DW_TILE_GUARD;
++   tile_size = ALIGN_POT(input_tile, THAMES_DW_TILE_ALIGN);
++   lead = dw_calc_border_top(operation) * operation->ifm.width + dw_calc_border_left(operation);
++   conv->tile_lead_in = ALIGN_POT(lead, THAMES_DW_TILE_ALIGN);
++   conv->tile.range.size = conv->tile_lead_in + tile_size;
++
++   return true;
++}
+diff --git a/src/gallium/drivers/thames/meson.build b/src/gallium/drivers/thames/meson.build
+index 7a2cbc3..af6d6fc 100644
+--- a/src/gallium/drivers/thames/meson.build
++++ b/src/gallium/drivers/thames/meson.build
+@@ -9,6 +9,7 @@ files_thames = files(
+   'codegen/thames_conv_emit.c',
+   'codegen/thames_conv_schedule.c',
+   'codegen/thames_conv_walk.c',
++  'codegen/thames_dw_schedule.c',
+   'codegen/thames_graph.c',
+   'codegen/thames_nchw.c',
+   'codegen/thames_nchw_rgb.c',
+diff --git a/src/gallium/drivers/thames/thames_device.c b/src/gallium/drivers/thames/thames_device.c
+index 9a10956..16137aa 100644
+--- a/src/gallium/drivers/thames/thames_device.c
++++ b/src/gallium/drivers/thames/thames_device.c
+@@ -425,6 +425,7 @@ static const struct thames_core_info thames_core_infos[] = {
+       .l2_aux_dsp_va = 0x7f000000u,
+       .l2_aux_size = 256u * 1024u,
+       .conv_tile_budget = 222u * 1024u,
++      .dw_tile_budget = 224u * 1024u,
+       .clock_mhz = 1000u,
+       .max_shift = 40u,
+    },
+diff --git a/src/gallium/drivers/thames/thames_device.h b/src/gallium/drivers/thames/thames_device.h
+index 00205f5..96630f7 100644
+--- a/src/gallium/drivers/thames/thames_device.h
++++ b/src/gallium/drivers/thames/thames_device.h
+@@ -49,6 +49,7 @@ struct thames_core_info {
+    unsigned l2_aux_size;
+ 
+    unsigned conv_tile_budget;
++   unsigned dw_tile_budget;
+ 
+    unsigned clock_mhz;
+ 
+diff --git a/src/gallium/drivers/thames/thames_lower.c b/src/gallium/drivers/thames/thames_lower.c
+index 3111aee..3d86284 100644
+--- a/src/gallium/drivers/thames/thames_lower.c
++++ b/src/gallium/drivers/thames/thames_lower.c
+@@ -586,6 +586,50 @@ lower_conv(struct thames_subgraph *subgraph,
+    util_dynarray_append(&subgraph->operations, operation);
+ }
+ 
++static void
++lower_dw(struct thames_subgraph *subgraph,
++         const struct pipe_ml_operation *poperation, unsigned out)
++{
++   const struct pipe_tensor *pinput = poperation->input_tensors[0];
++   const struct pipe_tensor *pweights = poperation->conv.weight_tensor;
++   const struct thames_core_info *core_info = thames_subgraph_get_core_info(subgraph);
++   struct thames_operation operation = {0};
++   struct thames_conv *conv = &operation.conv;
++   const struct thames_tensor *input;
++   const struct thames_tensor *output;
++   ASSERTED bool tile_fits;
++
++   operation.type = THAMES_OPERATION_TYPE_CONV;
++   conv->depthwise = true;
++   operation.input_idx[0] = thames_lower_ensure_nchw_input(subgraph, pinput);
++   operation.input_count = 1;
++   operation.output_idx = out;
++
++   copy_conv_shape(&operation, poperation);
++
++   input = thames_find_tensor(subgraph, operation.input_idx[0]);
++   output = thames_find_tensor(subgraph, out);
++
++   assert(conv->window.height == 3u && conv->window.width == 3u);
++   assert(poperation->conv.stride_x == poperation->conv.stride_y);
++   assert(conv->window.stride_width == 1u);
++   assert(pweights->dims[0] == 1u);
++   assert(input->shape.channels == operation.ofm.channels);
++   assert(poperation->conv.activation_min <= INT8_MIN);
++   assert(poperation->conv.activation_max >= INT8_MAX);
++   assert(output->shape.height == DIV_ROUND_UP(input->shape.height, conv->window.stride_height));
++   assert(output->shape.width == DIV_ROUND_UP(input->shape.width, conv->window.stride_width));
++   assert(conv->padding.top <= 1u && conv->padding.left <= 1u);
++
++   tile_fits = thames_dw_schedule(core_info, &operation, input, output);
++   assert(tile_fits);
++   assert(operation.ofm.channels % conv->chunk_channels == 0u);
++
++   operation.scratch_size = conv->tile.range.size;
++
++   util_dynarray_append(&subgraph->operations, operation);
++}
++
+ static unsigned
+ count_tensors(const struct pipe_ml_operation *poperations, unsigned count)
+ {
+@@ -643,7 +687,10 @@ thames_lower_graph(struct thames_subgraph *subgraph,
+          break;
+ 
+       case PIPE_ML_OPERATION_TYPE_CONVOLUTION:
+-         lower_conv(subgraph, poperation, out);
++         if (poperation->conv.depthwise)
++            lower_dw(subgraph, poperation, out);
++         else
++            lower_conv(subgraph, poperation, out);
+          break;
+ 
+       default:
+diff --git a/src/gallium/drivers/thames/thames_ml.c b/src/gallium/drivers/thames/thames_ml.c
+index 640ad8c..ef69aae 100644
+--- a/src/gallium/drivers/thames/thames_ml.c
++++ b/src/gallium/drivers/thames/thames_ml.c
+@@ -646,7 +646,7 @@ get_operation_type_name(const struct thames_operation *operation)
+    case THAMES_OPERATION_TYPE_ADD:
+       return "add";
+    case THAMES_OPERATION_TYPE_CONV:
+-      return "conv";
++      return operation->conv.depthwise ? "dw" : "conv";
+    case THAMES_OPERATION_TYPE_TO_NCHW:
+       return "to_nchw";
+    case THAMES_OPERATION_TYPE_FROM_NCHW:
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 29a6dcb..784b977 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -104,6 +104,8 @@ enum conv_walk {
+ };
+ 
+ struct thames_conv {
++   bool depthwise;
++
+    struct thames_window window;
+    struct thames_padding padding;
+    struct thames_coefs coefs;
+@@ -113,6 +115,8 @@ struct thames_conv {
+    unsigned tile_lead_in;
+    struct thames_block tile;
+ 
++   unsigned chunk_channels;
++
+    unsigned taps;
+ 
+    enum conv_walk walk;
+-- 
+2.55.0
+

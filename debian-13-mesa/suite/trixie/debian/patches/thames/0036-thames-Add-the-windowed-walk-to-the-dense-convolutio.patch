@@ -1,0 +1,167 @@
+From d9e6ab64781bc721e1e88db743a9d0dde58d00d2 Mon Sep 17 00:00:00 2001
+From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
+Date: Wed, 23 Sep 2026 12:18:45 +0200
+Subject: [PATCH 36/59] thames: Add the windowed walk to the dense convolution
+ kernel
+
+The main difference with the pointwise walk is that the outputs at the
+border are computed with inputs that are outside the activation. This is
+mostly dealt with in the SE templates, but some values need tuning in
+the emitted kernel.
+
+Generated-by: LLM
+---
+ .../drivers/thames/codegen/thames_conv_config.c    | 10 ++++++++++
+ .../drivers/thames/codegen/thames_conv_emit.c      |  9 ++++++++-
+ .../drivers/thames/codegen/thames_conv_priv.h      |  8 ++++++++
+ .../drivers/thames/codegen/thames_conv_walk.c      | 14 ++++++++++++++
+ src/gallium/drivers/thames/codegen/thames_units.h  |  2 ++
+ src/gallium/drivers/thames/thames_operation.h      |  3 +++
+ 6 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_config.c b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+index 0496b6b..fc38f09 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_config.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_config.c
+@@ -11,12 +11,19 @@
+ #include "thames_codegen.h"
+ #include "thames_conv_priv.h"
+ 
++static bool
++conv_is_padded(const struct thames_operation *operation)
++{
++   return operation->conv.padding.top || operation->conv.padding.bottom || operation->conv.padding.left || operation->conv.padding.right;
++}
++
+ static void
+ build_chunk_body(struct conv_chunk *chunk, const struct thames_operation *operation,
+                  unsigned blocks, unsigned groups)
+ {
+    const struct thames_conv *conv = &operation->conv;
+ 
++   chunk->padded = conv_is_padded(operation);
+    chunk->shift_gap = conv->coefs.shift_offset - conv->coefs.scale_offset;
+    chunk->stores = conv_calc_chunk_stores(conv, blocks);
+    chunk->groups = groups;
+@@ -338,6 +345,7 @@ build_chunk_configs(struct thames_subgraph *subgraph,
+ {
+    const struct thames_conv *conv = &operation->conv;
+    const unsigned pixel_blocks = conv_calc_pixel_blocks(pixels);
++   const unsigned row_pitch = thames_tensor_get_row_pitch(input);
+    struct conv_configs *configs;
+ 
+    build_chunk_body(chunk, operation, pixel_blocks, conv->channel_groups);
+@@ -350,6 +358,8 @@ build_chunk_configs(struct thames_subgraph *subgraph,
+    if (conv->walk == CONV_WALK_POINTWISE) {
+       build_pointwise_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
+    } else {
++      chunk->fill = (unsigned)(uint8_t)input->zero_point;
++      chunk->activations_offset = -(int)conv_calc_window_reach(operation, row_pitch);
+       build_windowed_activations_template(&configs->activations_template, operation, input, pixels, pixel_blocks);
+    }
+ 
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_emit.c b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+index 146ec91..0702e26 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_emit.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_emit.c
+@@ -50,11 +50,16 @@ emit_opens(struct thames_emitter *emitter, const struct conv_chunk *chunk)
+ 
+    EMIT(ADDD_I(D1, CONV_REG_WEIGHT_BASE, 0x0u, CONV_REG_WEIGHT_CURSOR));
+ 
+-   EMIT(ADDD_I(D1, CONV_REG_TILE_BASE, 0x0u, CONV_REG_ACTIVATIONS_CURSOR));
++   EMIT(ADDD_I(D1, CONV_REG_TILE_BASE, chunk->activations_offset, CONV_REG_ACTIVATIONS_CURSOR));
+ 
+    THAMES_UNITS_OPEN_SE0(CONV_CONFIGS_OFFSET(weights_template), CONV_REG_WEIGHT_CURSOR);
+    thames_units_open_mma(emitter, CONV_CONFIGS_OFFSET(mma_config), CONV_CONFIGS_OFFSET(mma_offset));
+ 
++   if (chunk->padded) {
++      EMIT(MVKU32(L2, chunk->fill, B0));
++      EMIT(MVC(S1X, B0, THAMES_UNITS_REG_SE1_FILL));
++   }
++
+    THAMES_UNITS_OPEN_SE1(CONV_CONFIGS_OFFSET(activations_template), CONV_REG_ACTIVATIONS_CURSOR);
+ 
+    EMIT(ADDD_I(D1, CONV_REG_BIAS_BASE, 0x0u, CONV_REG_BIAS_TABLE));
+@@ -419,4 +424,6 @@ thames_compile_conv(struct thames_subgraph *subgraph,
+ 
+    if (conv->walk == CONV_WALK_POINTWISE)
+       thames_conv_emit_pointwise(&emitter, subgraph, operation, chunks);
++   else
++      thames_conv_emit_windowed(&emitter, subgraph, operation, chunks);
+ }
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_priv.h b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+index 0290e11..adbc959 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_priv.h
++++ b/src/gallium/drivers/thames/codegen/thames_conv_priv.h
+@@ -103,6 +103,9 @@ struct conv_chunk {
+    unsigned tile_write;
+    unsigned tile_vectors;
+ 
++   bool padded;
++   unsigned fill;
++   int activations_offset;
+    unsigned shift_gap;
+ 
+    unsigned stores;
+@@ -174,4 +177,9 @@ void thames_conv_emit_pointwise(struct thames_emitter *emitter,
+                                 const struct thames_operation *operation,
+                                 const struct conv_chunk *chunks);
+ 
++void thames_conv_emit_windowed(struct thames_emitter *emitter,
++                               const struct thames_subgraph *subgraph,
++                               const struct thames_operation *operation,
++                               const struct conv_chunk *chunks);
++
+ #endif /* THAMES_CONV_PRIV_H */
+diff --git a/src/gallium/drivers/thames/codegen/thames_conv_walk.c b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+index 8c2716e..c5e54c7 100644
+--- a/src/gallium/drivers/thames/codegen/thames_conv_walk.c
++++ b/src/gallium/drivers/thames/codegen/thames_conv_walk.c
+@@ -55,3 +55,17 @@ thames_conv_emit_pointwise(struct thames_emitter *emitter,
+ 
+    thames_conv_emit_closes(emitter);
+ }
++
++void
++thames_conv_emit_windowed(struct thames_emitter *emitter,
++                          const struct thames_subgraph *subgraph,
++                          const struct thames_operation *operation,
++                          const struct conv_chunk *chunks)
++{
++   const struct conv_chunk *chunk = &chunks[CONV_CHUNK_FULL];
++
++   thames_conv_emit_tile_fill(emitter, subgraph, operation, chunk);
++   thames_conv_emit_body(emitter, chunk);
++
++   thames_conv_emit_closes(emitter);
++}
+diff --git a/src/gallium/drivers/thames/codegen/thames_units.h b/src/gallium/drivers/thames/codegen/thames_units.h
+index 221e00b..66e6fe1 100644
+--- a/src/gallium/drivers/thames/codegen/thames_units.h
++++ b/src/gallium/drivers/thames/codegen/thames_units.h
+@@ -21,6 +21,8 @@
+ #define THAMES_UNITS_REG_HALF_HIGH VBM0
+ #define THAMES_UNITS_REG_HALF_LOW  VBM1
+ 
++#define THAMES_UNITS_REG_SE1_FILL ECR541
++
+ #define THAMES_UNITS_REG_MMA_OFFSET VB1
+ 
+ #define THAMES_UNITS_REG_MMA_CONFIG_LOW         CUCR0
+diff --git a/src/gallium/drivers/thames/thames_operation.h b/src/gallium/drivers/thames/thames_operation.h
+index 38a44b3..8032996 100644
+--- a/src/gallium/drivers/thames/thames_operation.h
++++ b/src/gallium/drivers/thames/thames_operation.h
+@@ -133,6 +133,9 @@ thames_conv_get_tile_data(const struct thames_conv *conv)
+ {
+    struct thames_address_range tile_data = conv->tile.range;
+ 
++   tile_data.offset += conv->tile_lead_in;
++   tile_data.size -= conv->tile_lead_in;
++
+    return tile_data;
+ }
+ 
+-- 
+2.55.0
+
