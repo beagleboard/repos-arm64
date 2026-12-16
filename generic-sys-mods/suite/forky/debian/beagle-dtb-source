@@ -61,6 +61,10 @@ git_repo="https://github.com/beagleboard/spidev-test"
 git_target="spidev-test"
 git_clone
 
+git_repo="https://github.com/beagleboard/thames-firmware-archive"
+git_target="thames-firmware-archive"
+git_clone
+
 git_repo="https://github.com/TexasInstruments/open-pru.git"
 git_target="open-pru"
 git_clone
