@@ -3,7 +3,7 @@
 #https://github.com/coder/code-server/releases
 
 arch="arm64"
-ver="4.150.0"
+ver="4.151.0"
 
 package_name="bb-code-server"
 debian_pkg_name="${package_name}"
@@ -24,7 +24,7 @@ debian_dl_1="https://github.com/coder/code-server/releases/download/v${ver}/code
 
 clear_changelog="enable"
 
-bookworm_version="~bookworm+20261210"
-trixie_version="~trixie+20261210"
-forky_version="~forky+20261210"
-noble_version="~noble+20261210"
+bookworm_version="~bookworm+20261217"
+trixie_version="~trixie+20261217"
+forky_version="~forky+20261217"
+noble_version="~noble+20261217"

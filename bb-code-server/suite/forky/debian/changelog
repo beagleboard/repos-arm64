@@ -1,8 +1,8 @@
-bb-code-server (4.150.0-0bbbio0~forky+20261210) forky; urgency=low
+bb-code-server (4.151.0-0bbbio0~forky+20261217) forky; urgency=low
 
   * Changed
-  * Updated to Code 1.150.0
+  * Updated to Code 1.151.0
   * Updated Node to v24.22.3
 
- -- Robert Nelson <robertcnelson@gmail.com>  Thu, 10 Dec 2026 08:49:07 -0600
+ -- Robert Nelson <robertcnelson@gmail.com>  Thu, 17 Dec 2026 10:11:18 -0600
 
