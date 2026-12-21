@@ -1,0 +1,11 @@
+bb-u-boot-boneblack-wireless2 (2027.01.20261207.0-0~forky+20261221) forky; urgency=low
+
+  * 20261207 - v2027.01-rc4 - https://github.com/u-boot/u-boot/releases/tag/v2027.01-rc4
+  * 20261119 - 12.02.00.07 - https://github.com/TexasInstruments/ti-linux-firmware/releases/tag/12.02.00.07
+  * 20261016 - 4.11.0 - https://github.com/OP-TEE/optee_os/commits/4.11.0
+  * 20261121 - lts-v2.14.15 - https://github.com/TrustedFirmware-A/trusted-firmware-a/releases/tag/lts-v2.14.15
+  * add extlinux.conf boot menu options over serial
+  * compressed /Image.gz by default
+
+ -- Robert Nelson <robertcnelson@gmail.com>  Mon, 21 Dec 2026 10:19:43 -0600
+
