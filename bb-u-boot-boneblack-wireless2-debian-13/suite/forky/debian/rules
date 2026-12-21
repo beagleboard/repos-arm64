@@ -8,7 +8,7 @@ export DH_VERBOSE=1
 export DEB_BUILD_MAINT_OPTIONS = hardening=-branch,-fortify
 export DEB_BUILD_MAINT_OPTIONS += reproducible=-timeless
 
-TARGETDIR=bb-u-boot-beagleplay
+TARGETDIR=bb-u-boot-boneblack-wireless2
 #/opt/u-boot/$(TARGETDIR)/
 
 #ti-linux-firmware

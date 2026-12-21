@@ -1,4 +1,4 @@
-Source: bb-u-boot-beagleplay
+Source: bb-u-boot-boneblack-wireless2
 Section: misc
 Priority: extra
 Maintainer: Robert Nelson <robertcnelson@gmail.com>
@@ -27,11 +27,11 @@ Build-Depends:
  , yamllint
 Standards-Version: 4.5.1
 
-Package: bb-u-boot-beagleplay
+Package: bb-u-boot-boneblack-wireless2
 Architecture: arm64
 Depends:
  ${shlibs:Depends}
  , ${misc:Depends}
  , mmc-utils
-Description: beagleboard.org u-boot for beagleplay
- beagleboard.org u-boot for beagleplay
+Description: beagleboard.org u-boot for beagle boneblack wireless2
+ beagleboard.org u-boot for beagle boneblack wireless2
