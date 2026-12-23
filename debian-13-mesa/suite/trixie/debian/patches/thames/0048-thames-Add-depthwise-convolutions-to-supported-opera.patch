@@ -1,4 +1,4 @@
-From 9db90738216384549633929db781b96bdf9f0216 Mon Sep 17 00:00:00 2001
+From ed20b8d244445ad491baf3e4149142c87c5eb735 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 48/59] thames: Add depthwise convolutions to supported

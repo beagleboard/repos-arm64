@@ -1,4 +1,4 @@
-From 16ff18ebf5bef961b514ff547dbc45bf6748457c Mon Sep 17 00:00:00 2001
+From 8f374b4813b704ccce01ae0e9b440443ee5c284b Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 4 Nov 2026 10:02:33 +0100
 Subject: [PATCH 06/59] pipe-loader: Only probe the accel nodes that exist

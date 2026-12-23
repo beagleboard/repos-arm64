@@ -1,4 +1,4 @@
-From da5dae7651206b30d4d53de1b9eb6d5ab66501fd Mon Sep 17 00:00:00 2001
+From 229ed3cb5ff2551f474267ab945dfe6f3c294c82 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 30/59] thames: Add row walk for pointwise dense convolutions

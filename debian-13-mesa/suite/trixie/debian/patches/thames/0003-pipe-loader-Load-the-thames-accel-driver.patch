@@ -1,4 +1,4 @@
-From 705a9a5e1fbcaf66fbcc6b0296c1e6a6ef1ddb86 Mon Sep 17 00:00:00 2001
+From ced20e263c938d7348c5ed7e4f1089bdfebfe438 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:44 +0200
 Subject: [PATCH 03/59] pipe-loader: Load the thames accel driver

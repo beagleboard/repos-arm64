@@ -1,4 +1,4 @@
-From 7f2f983d5c781e1ba26a3dace5f89421abf57276 Mon Sep 17 00:00:00 2001
+From eb5ee60e2f05b6fe0a6aea8ba21fff93f6b06d07 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 24/59] thames: Accept the ADD operations that we can support

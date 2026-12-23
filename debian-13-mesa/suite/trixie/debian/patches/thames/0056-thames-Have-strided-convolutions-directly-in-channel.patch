@@ -1,4 +1,4 @@
-From 65d99af2bb76f6260017f0d7398b770429ae601f Mon Sep 17 00:00:00 2001
+From f35b17cc17c8fcaf4c073b7e5a96f3dc10c83bc0 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Thu, 15 Oct 2026 11:17:20 +0200
 Subject: [PATCH 56/59] thames: Have strided convolutions directly in

@@ -1,4 +1,4 @@
-From cb714488cac8a3d87191efee4b5bba1ecd9ad4f8 Mon Sep 17 00:00:00 2001
+From fa06e7a6d21eaa87326f3a14c4c7dafb35cc1098 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 39/59] thames: Fill SE/SA/MMA configs for strided dense

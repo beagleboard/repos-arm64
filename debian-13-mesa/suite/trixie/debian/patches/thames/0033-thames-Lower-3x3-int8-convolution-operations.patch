@@ -1,4 +1,4 @@
-From c471279dcc91d33e777e645094b261bba3002fb9 Mon Sep 17 00:00:00 2001
+From 5deaaad09530b6374683703137dc809f165303ba Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 33/59] thames: Lower 3x3 int8 convolution operations

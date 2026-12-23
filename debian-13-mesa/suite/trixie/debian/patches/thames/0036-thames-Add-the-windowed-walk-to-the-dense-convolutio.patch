@@ -1,4 +1,4 @@
-From d9e6ab64781bc721e1e88db743a9d0dde58d00d2 Mon Sep 17 00:00:00 2001
+From 9e6f4720771c3c73f7c8c1073552993b06b2343d Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 36/59] thames: Add the windowed walk to the dense convolution

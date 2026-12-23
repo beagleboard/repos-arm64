@@ -1,4 +1,4 @@
-From f8e19f8f6d544861ed8e2f231667d6051a9ddc06 Mon Sep 17 00:00:00 2001
+From d15acd64452d02d46ab0761df8ea9a7b40b79a5f Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 14/59] thames: Introduce execution of subgraphs

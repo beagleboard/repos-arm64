@@ -1,4 +1,4 @@
-From 2f9697b6ece35c5d7d916dc503f35d1bc3af9019 Mon Sep 17 00:00:00 2001
+From ee7cda66ed996e2e4b60975f99613a6dcff0895a Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 25/59] thames: Copy in the MMA header from the TI CGT compiler

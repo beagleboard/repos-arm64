@@ -1,4 +1,4 @@
-From 5c73cdee806f4f6ee682355820abf5162277c3b5 Mon Sep 17 00:00:00 2001
+From 8bd25fbf9c1367cde26223a16eafb0106d76d595 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 49/59] thames: Implement stride-2 depthwise convolutions

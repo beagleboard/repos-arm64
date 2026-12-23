@@ -1,4 +1,4 @@
-meson-check-TLSDESC-support-with-a-shared-library.patch
+#placeholder
 thames/0001-teflon-tests-Allow-invoking-the-test-s-subgraphs-N-t.patch
 thames/0002-thames-Initial-commit-of-a-driver-for-TI-s-NPU.patch
 thames/0003-pipe-loader-Load-the-thames-accel-driver.patch

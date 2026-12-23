@@ -1,4 +1,4 @@
-From f9b75ade7b4570e99ae081039ad2120c1c1d717a Mon Sep 17 00:00:00 2001
+From 90ed671175c1f4db3c9d1bed0cca28dc3ed1de8c Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:44 +0200
 Subject: [PATCH 02/59] thames: Initial commit of a driver for TI's NPU
@@ -879,7 +879,7 @@ index 0000000..74d340f
 +
 +#endif /* _THAMES_DRM_H_ */
 diff --git a/meson.build b/meson.build
-index f676f57..ac476dd 100644
+index 7fe7b53..772a1e0 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -205,7 +205,7 @@ elif gallium_drivers.contains('all')

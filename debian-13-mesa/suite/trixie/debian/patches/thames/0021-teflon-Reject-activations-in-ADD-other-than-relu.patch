@@ -1,4 +1,4 @@
-From 06e7954b6b22da915698b768679722ba67d9d197 Mon Sep 17 00:00:00 2001
+From ec4584a6410ba5f82e1fba546e602b4d22a1d61b Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 21/59] teflon: Reject activations in ADD other than relu

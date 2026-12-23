@@ -1,4 +1,4 @@
-From e2162a776cc75d12c77a81b1136ea001d5ecbcac Mon Sep 17 00:00:00 2001
+From 783b2472bf5de995b41b6a4b4f1817f58484f3aa Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 42/59] thames: Lower depthwise convolutions

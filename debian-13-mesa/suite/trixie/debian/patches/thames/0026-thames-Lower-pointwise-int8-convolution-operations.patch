@@ -1,4 +1,4 @@
-From a4787af6d152144684f51e44d9b2071a32e0d060 Mon Sep 17 00:00:00 2001
+From 640f6cc1546c4e16444d57d0c770a8c503fcc38d Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 26/59] thames: Lower pointwise int8 convolution operations

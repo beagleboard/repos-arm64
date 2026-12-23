@@ -1,4 +1,4 @@
-From e651f71c0f99c2e469a31133adadf878768697cc Mon Sep 17 00:00:00 2001
+From e2d7254b9a63cdcf4757f83b39da03477ef57a27 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 30 Sep 2026 16:55:08 +0200
 Subject: [PATCH 16/59] thames: Report faults from the DSP side

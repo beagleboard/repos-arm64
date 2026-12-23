@@ -1,4 +1,4 @@
-From 82a97c1e5130e4bb21ab1f8f892bc3441b75c98a Mon Sep 17 00:00:00 2001
+From 90948f1e23ed4d6a01f2a0057312eff261456ae0 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 37/59] thames: Announce support for 3x3 dense convolutions

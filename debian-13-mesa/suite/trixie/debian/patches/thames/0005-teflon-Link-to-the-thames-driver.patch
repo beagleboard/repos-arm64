@@ -1,4 +1,4 @@
-From 0e1463f505227dd1ba2baf8ccf56d21b72bed481 Mon Sep 17 00:00:00 2001
+From a3076f6676535b4a73f77996dacb08bafaed74ba Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:44 +0200
 Subject: [PATCH 05/59] teflon: Link to the thames driver

@@ -1,4 +1,4 @@
-From 218c3ac9f42f261f9f9cf74de57512cd91c8aaad Mon Sep 17 00:00:00 2001
+From 718b15653897e619e1f021e534d329a613e7d4f4 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 38/59] thames: Lower strided dense convolutions

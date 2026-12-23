@@ -1,4 +1,4 @@
-From 2ff7cc6cf94e15440095afcb7069ed4a281eea21 Mon Sep 17 00:00:00 2001
+From 3c61a80f039cb1fae6adf43b7d286d57f62c118e Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 40/59] thames: Emit the walk for strided dense convolutions

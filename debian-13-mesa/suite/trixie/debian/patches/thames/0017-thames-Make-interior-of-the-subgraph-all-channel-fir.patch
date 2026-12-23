@@ -1,4 +1,4 @@
-From 74534e645a4619ff8ea297db7fa2b27ef653bc7d Mon Sep 17 00:00:00 2001
+From 0304c0502a009f348f2e08eaa1b85e296edf2e92 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 17/59] thames: Make interior of the subgraph all channel-first

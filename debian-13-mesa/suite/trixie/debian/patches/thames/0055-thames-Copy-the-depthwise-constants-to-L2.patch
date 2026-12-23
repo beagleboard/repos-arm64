@@ -1,4 +1,4 @@
-From f3a2e8d4d244b9c5c5153ba14b37a74f01480ac0 Mon Sep 17 00:00:00 2001
+From b7189ace7da3bcbb31b701e73e31a7ddc2be3e64 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 14 Oct 2026 10:42:39 +0200
 Subject: [PATCH 55/59] thames: Copy the depthwise constants to L2

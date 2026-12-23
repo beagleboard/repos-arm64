@@ -1,4 +1,4 @@
-From 644b1e3543f2794b351009650aee401fa064c45c Mon Sep 17 00:00:00 2001
+From 7789669b5dd60e4e6541de14ba94ffe500612858 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 43/59] thames: Prepare coefficients for depthwise convolutions

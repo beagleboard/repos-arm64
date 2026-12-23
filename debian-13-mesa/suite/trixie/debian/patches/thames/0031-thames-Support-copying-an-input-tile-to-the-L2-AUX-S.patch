@@ -1,4 +1,4 @@
-From 3839a0f761b616ffead18bd59b114a1f5077965a Mon Sep 17 00:00:00 2001
+From 6b96f0200e1d3a81b475a0053d7fcbd7de8aa98d Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 31/59] thames: Support copying an input tile to the L2 AUX

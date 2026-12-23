@@ -1,4 +1,4 @@
-From eada96f2e01f1a6d02b5f7a48d5e60fe13126552 Mon Sep 17 00:00:00 2001
+From cfce85410f6c92fcf3fe70dadc45f9e3ff9acc21 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Mon, 12 Oct 2026 15:22:46 +0200
 Subject: [PATCH 01/59] teflon/tests: Allow invoking the test's subgraphs N

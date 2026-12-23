@@ -1,4 +1,4 @@
-From f2076df9650df48b89a63812428920951934899a Mon Sep 17 00:00:00 2001
+From 794c8c413c0f8453f07dc5f5a0dc49f3e623e2ac Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 50/59] thames: Mark stride 2 depthwise convolutions as

@@ -1,4 +1,4 @@
-From 4012bb6905009a542bbc9570fff291d73228f841 Mon Sep 17 00:00:00 2001
+From 1c133bf81f3914f0de920065cd4e44b24393d96c Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 11/59] thames: Introduce lowering loop

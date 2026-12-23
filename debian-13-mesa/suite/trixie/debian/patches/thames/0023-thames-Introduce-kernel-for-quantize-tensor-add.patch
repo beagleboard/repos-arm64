@@ -1,4 +1,4 @@
-From cfcdd8942c046894e2f82c1d5903c970480c12ff Mon Sep 17 00:00:00 2001
+From d02f4dca0d7fb331deb3172fd611d2fb386c615c Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 23/59] thames: Introduce kernel for quantize tensor add

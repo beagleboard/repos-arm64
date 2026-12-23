@@ -1,4 +1,4 @@
-From 65ef02153edf5ee41b4ed2145701defe2771157e Mon Sep 17 00:00:00 2001
+From bd14b8a1563ff907efa42c9663f0f0b4f7da3026 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 52/59] thames: Emit timestamps for the copy phase of

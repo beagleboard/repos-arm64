@@ -1,4 +1,4 @@
-From 0a9fc7973cc832d605aa12b72495a6fb15e89215 Mon Sep 17 00:00:00 2001
+From 11a204572b4c13719b12dfde45a5b25553a650fc Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 44/59] thames: Configure the fixed-function units for

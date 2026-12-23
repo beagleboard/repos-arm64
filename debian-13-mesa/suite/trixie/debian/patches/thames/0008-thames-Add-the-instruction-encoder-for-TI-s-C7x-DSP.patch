@@ -1,4 +1,4 @@
-From 3e6d7b7a61ae8afb2531b1ae67537723d9c8a3e9 Mon Sep 17 00:00:00 2001
+From 68235e5ce1cb1e527f47cad29a7a187240faa88a Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:44 +0200
 Subject: [PATCH 08/59] thames: Add the instruction encoder for TI's C7x DSP

@@ -1,4 +1,4 @@
-From 16abf9691315179e4afceb9cd5f4719ab175b400 Mon Sep 17 00:00:00 2001
+From 27e5040bdbb95cbf6889351584a3bccfec6c7a5f Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:44 +0200
 Subject: [PATCH 04/59] teflon: Compare accel driver names for equality

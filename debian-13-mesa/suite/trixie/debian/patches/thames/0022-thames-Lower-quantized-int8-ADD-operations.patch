@@ -1,4 +1,4 @@
-From 716c57cd7dc61543e23a7bb8f1a0341481b18cd7 Mon Sep 17 00:00:00 2001
+From e3c0e5f789d69e310da92e09a8dfa2925b3d5de2 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 22/59] thames: Lower quantized int8 ADD operations

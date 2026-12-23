@@ -1,4 +1,4 @@
-From 65b79f1db94998e5785dfdf47e0f567145e7575c Mon Sep 17 00:00:00 2001
+From 76633239a20cc96c83cd7350d221e01917495115 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 45/59] thames: Add compilation of depthwise convolutions

@@ -1,4 +1,4 @@
-From 2f9bf22ee4b17c651cd42d3f895d13c528fbb733 Mon Sep 17 00:00:00 2001
+From da890483787a65790f7ac877f3b6d597fb714060 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 32/59] thames: Report pointwise convolutions as supported to

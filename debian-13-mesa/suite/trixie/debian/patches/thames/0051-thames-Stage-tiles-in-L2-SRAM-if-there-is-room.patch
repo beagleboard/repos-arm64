@@ -1,4 +1,4 @@
-From 2fe83fe46a28a67b213ba920834571518e52af74 Mon Sep 17 00:00:00 2001
+From bea517f9ee495af56f79c207435eda32a92cce9b Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 51/59] thames: Stage tiles in L2 SRAM if there is room

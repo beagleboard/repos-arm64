@@ -1,4 +1,4 @@
-From 099f8b86cb4f51da64c1109bb0272d0bf4943bf1 Mon Sep 17 00:00:00 2001
+From 83278dd851e0499ee86536c8f7bf02f3bc735b43 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 34/59] thames: Prepare coefficients for 3x3 dense convolution

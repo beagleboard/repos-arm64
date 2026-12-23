@@ -1,4 +1,4 @@
-From 7f5338028f6853eb43f7d0fccb55152ae0ca1b7f Mon Sep 17 00:00:00 2001
+From 847e82945b95a301178ae3e6644f31bc96203b36 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 46/59] thames: Add the narrow walk for the depthwise kernel

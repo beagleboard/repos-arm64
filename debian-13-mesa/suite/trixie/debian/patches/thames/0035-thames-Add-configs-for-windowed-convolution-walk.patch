@@ -1,4 +1,4 @@
-From 805fb0ab3773397e4a27605008a2b16679263eae Mon Sep 17 00:00:00 2001
+From cf52c6719f9dfc5c7cbc963d79adaa4c36ab8333 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 35/59] thames: Add configs for windowed convolution walk

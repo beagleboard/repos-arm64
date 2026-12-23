@@ -1,4 +1,4 @@
-From 5b3d955985fa6eaa9639267e5bdd84afa64417bb Mon Sep 17 00:00:00 2001
+From 2c8aa24d09fefe1f3f45d18e0c1d9c37d35457b7 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 4 Nov 2026 10:02:33 +0100
 Subject: [PATCH 07/59] teflon: Drop dead device probe code

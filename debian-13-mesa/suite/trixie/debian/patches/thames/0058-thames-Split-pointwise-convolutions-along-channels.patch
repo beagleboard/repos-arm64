@@ -1,4 +1,4 @@
-From c2830a47f34d02da107819fd7452efb2f7751f5e Mon Sep 17 00:00:00 2001
+From 786d5d017dfa45b881a7260061587e5da095b6d2 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 25 Nov 2026 09:23:45 +0100
 Subject: [PATCH 58/59] thames: Split pointwise convolutions along channels

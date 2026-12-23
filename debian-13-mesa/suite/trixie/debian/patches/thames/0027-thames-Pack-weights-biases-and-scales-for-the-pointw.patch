@@ -1,4 +1,4 @@
-From d73d5664930837cca5fc93e3270de52a4520bf06 Mon Sep 17 00:00:00 2001
+From 9cf93f607c1e14ca59c2c555480d9e66cad91594 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 27/59] thames: Pack weights, biases and scales for the

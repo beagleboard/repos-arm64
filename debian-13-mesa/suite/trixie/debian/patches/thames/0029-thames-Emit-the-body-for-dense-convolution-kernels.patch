@@ -1,4 +1,4 @@
-From 1da7e3f6e6806ece5e28862331a52ca3086b2c23 Mon Sep 17 00:00:00 2001
+From 287c6f75ca94d0e757a22f2f9c6261a641ac64ad Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 29/59] thames: Emit the body for dense convolution kernels

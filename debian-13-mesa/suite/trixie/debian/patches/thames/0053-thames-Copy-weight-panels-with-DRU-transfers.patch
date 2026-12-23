@@ -1,4 +1,4 @@
-From 54663bffd8a8e0cd13325470f0cb7950ce4f5df5 Mon Sep 17 00:00:00 2001
+From 77ac97b8e8388647180cd580530f922d5827287a Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Thu, 1 Oct 2026 10:42:44 +0200
 Subject: [PATCH 53/59] thames: Copy weight panels with DRU transfers

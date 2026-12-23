@@ -1,4 +1,4 @@
-From 15e384a8109e90795a194773e3e536e6e4f83f6e Mon Sep 17 00:00:00 2001
+From 179195eee57c7ffd568e28b661124f854d7c42ce Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 12/59] thames: Add tensor arena allocation algorithm

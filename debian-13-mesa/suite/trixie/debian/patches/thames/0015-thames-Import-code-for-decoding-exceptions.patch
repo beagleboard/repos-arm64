@@ -1,4 +1,4 @@
-From ee97b296fb4ac16717afddb037dc4429dc910b25 Mon Sep 17 00:00:00 2001
+From 7226750f3d25f10e7aa793fbe45c7145ee5a8993 Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 30 Sep 2026 16:53:49 +0200
 Subject: [PATCH 15/59] thames: Import code for decoding exceptions

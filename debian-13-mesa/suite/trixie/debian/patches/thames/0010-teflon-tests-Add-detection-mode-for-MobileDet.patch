@@ -1,4 +1,4 @@
-From df9f9ab1aa8154a0a0c64e991fa6ee0af88aa137 Mon Sep 17 00:00:00 2001
+From 591c9af4045177e28ac564f0929c5a14e8f3999a Mon Sep 17 00:00:00 2001
 From: Tomeu Vizoso <tomeu@tomeuvizoso.net>
 Date: Wed, 23 Sep 2026 12:18:45 +0200
 Subject: [PATCH 10/59] teflon/tests: Add detection mode for MobileDet
