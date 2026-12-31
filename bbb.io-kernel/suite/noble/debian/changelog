@@ -1,7 +1,6 @@
-bbb.io-kernel (1.20261229.0-0~noble+20261229) noble; urgency=low
+bbb.io-kernel (1.20261231.0-0~noble+20261231) noble; urgency=low
 
   * Kernel Updates
-  * linux-image-6.18.71-arm64-k3-r73
 
- -- Robert Nelson <robertcnelson@gmail.com>  Tue, 29 Dec 2026 08:42:21 -0600
+ -- Robert Nelson <robertcnelson@gmail.com>  Thu, 31 Dec 2026 12:37:47 -0600
 
